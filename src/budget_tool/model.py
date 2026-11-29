@@ -133,6 +133,20 @@ class UnbudgetedRow:
 
 
 @dataclass(frozen=True)
+class TransferMismatch:
+    """跨账户资产转移两侧用途分布不一致的记录。"""
+
+    date: date
+    from_account: str
+    to_account: str
+    currency: str
+    amount: Decimal
+    from_slices: tuple[Slice, ...]
+    to_slices: tuple[Slice, ...]
+    source: Source
+
+
+@dataclass(frozen=True)
 class FlowBookRow:
     """流水账户的累计账面。"""
 
@@ -237,6 +251,7 @@ class Analysis:
     events: tuple[FlowEvent, ...]
     flow_books: tuple[FlowBookRow, ...]
     flow_events: tuple[FlowBookEvent, ...]
+    transfer_mismatches: tuple[TransferMismatch, ...]
     cap: CapInfo | None
     limits: tuple[LimitRow, ...]
     allocations: tuple[AllocationRow, ...]

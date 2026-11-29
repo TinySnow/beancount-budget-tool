@@ -22,6 +22,7 @@ from .model import (
     FlowBookEvent,
     FlowBookRow,
     FlowEvent,
+    TransferMismatch,
     Issue,
     LimitRow,
     Slice,
@@ -521,6 +522,8 @@ def _apply_transfer(
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
     unbudgeted: dict[tuple[str, str], Decimal],
+    transaction: Transaction,
+    mismatches: list[TransferMismatch],
 ) -> None:
     if sum((leg.number for leg in legs), Decimal("0")) != 0:
         raise RuleError(
@@ -603,15 +606,18 @@ def _apply_transfer(
     recipient_slices = recipient.explicit
     if recipient_slices is None:
         recipient_slices = tuple(item for item in donor_slices)
-    elif (
-        donor.explicit is not None
-        and (len(donor_slices) > 1 or len(recipient_slices) > 1)
-        and _vector(donor_slices) != _vector(recipient_slices)
-    ):
-        raise RuleError(
-            "TRANSFER_VECTOR_MISMATCH",
-            "跨账户转移两侧的用途分布不一致",
-            "把两侧改成完全相同的用途和金额；如果只是想改用途，用同一账户的虚拟调拨",
+    elif _vector(donor_slices) != _vector(recipient_slices):
+        mismatches.append(
+            TransferMismatch(
+                date=transaction.date,
+                from_account=donor.account,
+                to_account=recipient.account,
+                currency=donor.currency,
+                amount=abs(donor.number),
+                from_slices=donor_slices,
+                to_slices=recipient_slices,
+                source=transaction.source,
+            )
         )
 
     for item in donor_slices:
@@ -641,6 +647,7 @@ def _apply(
     debts: dict[tuple[str, str], Decimal],
     debt_totals: dict[str, Decimal],
     events: list[FlowEvent],
+    mismatches: list[TransferMismatch],
 ) -> tuple[Decimal, Decimal]:
     for key in ("fund", "budget", "tracking"):
         if key in transaction.meta:
@@ -718,7 +725,7 @@ def _apply(
             )
         return Decimal("0"), expense_default
     if roots == {"Assets"}:
-        _apply_transfer(legs, balances, actual, unbudgeted)
+        _apply_transfer(legs, balances, actual, unbudgeted, transaction, mismatches)
         return Decimal("0"), Decimal("0")
     if roots in ({"Expenses", "Liabilities"}, {"Assets", "Expenses", "Liabilities"}):
         expense_default = _apply_card_purchase(
@@ -1087,6 +1094,7 @@ def _pending(
         events=(),
         flow_books=(),
         flow_events=(),
+        transfer_mismatches=(),
         cap=None,
         limits=(),
         allocations=(),
@@ -1184,6 +1192,7 @@ def compute(
     book: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
     allocation_events: list[tuple[date, str, str, Decimal]] = []
     flow_events: list[FlowBookEvent] = []
+    mismatches: list[TransferMismatch] = []
     expenses: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     debts: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
@@ -1229,6 +1238,7 @@ def compute(
                 debts,
                 debt_totals,
                 events,
+                mismatches,
             )
         except RuleError as error:
             issues.append(_issue(transaction, error))
@@ -1374,6 +1384,7 @@ def compute(
         events=tuple(events),
         flow_books=flow_book_rows,
         flow_events=period_flow_events,
+        transfer_mismatches=tuple(mismatches),
         cap=cap_info,
         limits=limits,
         allocations=tuple(allocations),

@@ -281,7 +281,7 @@ def test_compact_multi_slice_salary(tmp_path: Path) -> None:
     }
 
 
-def test_transfer_vector_mismatch_is_pending(tmp_path: Path) -> None:
+def test_transfer_vector_mismatch_is_recorded(tmp_path: Path) -> None:
     config = _write_case(
         tmp_path,
         """\
@@ -303,14 +303,26 @@ def test_transfer_vector_mismatch_is_pending(tmp_path: Path) -> None:
         opening="""\
         Assets:Bank:A:
           CNY:
-            自由资金: '700'
+            储蓄: '100'
+            电子产品: '600'
         """,
     )
 
     analysis = compute(config, "2026-10")
 
-    assert analysis.status == "pending"
-    assert analysis.issues[0].code == "TRANSFER_VECTOR_MISMATCH"
+    assert analysis.status == "certified"
+    assert len(analysis.transfer_mismatches) == 1
+    mismatch = analysis.transfer_mismatches[0]
+    assert mismatch.from_account == "Assets:Bank:A"
+    assert mismatch.to_account == "Assets:Bank:B"
+    assert [(item.name, item.amount) for item in mismatch.from_slices] == [
+        ("储蓄", Decimal("100")),
+        ("电子产品", Decimal("600")),
+    ]
+    assert [(item.name, item.amount) for item in mismatch.to_slices] == [
+        ("储蓄", Decimal("200")),
+        ("电子产品", Decimal("500")),
+    ]
 
 
 def test_opening_mismatch_is_pending(tmp_path: Path) -> None:

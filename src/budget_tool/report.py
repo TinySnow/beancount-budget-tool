@@ -229,6 +229,28 @@ def _render_report(analysis: Analysis) -> str:
     else:
         lines.append("  （无）")
 
+    lines.extend(["", "【用途不一致的资产转移】"])
+    if analysis.transfer_mismatches:
+        mismatch_rows = [
+            (
+                row.date.isoformat(),
+                row.from_account,
+                row.to_account,
+                _money(row.amount),
+                "，".join(f"{item.name} {_money(item.amount)}" for item in row.from_slices),
+                "，".join(f"{item.name} {_money(item.amount)}" for item in row.to_slices),
+            )
+            for row in analysis.transfer_mismatches
+        ]
+        lines.extend(
+            _table(
+                ("日期", "转出账户", "转入账户", "金额", "转出用途", "转入用途"),
+                mismatch_rows,
+            )
+        )
+    else:
+        lines.append("  （无）")
+
     lines.extend(["", "【预算外】"])
     unbudgeted_rows = [
         (row.account, _money(row.amount)) for row in analysis.unbudgeted

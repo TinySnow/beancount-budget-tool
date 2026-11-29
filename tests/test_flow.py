@@ -115,7 +115,7 @@ def test_redemption_can_make_flow_book_negative(tmp_path: Path) -> None:
     assert analysis.allocations[0].actual == Decimal("0")
 
 
-def test_purpose_change_is_pending(tmp_path: Path) -> None:
+def test_purpose_change_is_allowed_and_counts_g(tmp_path: Path) -> None:
     ledger = """\
     option "operating_currency" "CNY"
     2026-01-01 open Assets:Bank CNY
@@ -134,8 +134,11 @@ def test_purpose_change_is_pending(tmp_path: Path) -> None:
     """
     analysis = compute(_write(tmp_path, ledger=ledger, opening="自由资金: '1000'"), "2026-03")
 
-    assert analysis.status == "pending"
-    assert analysis.issues[0].code == "FLOW_PURPOSE_CHANGE_UNSUPPORTED"
+    assert analysis.status == "certified"
+    balances = {(row.account, row.subject): row.amount for row in analysis.balances}
+    assert balances == {("Assets:Bank", "自由资金"): Decimal("800")}
+    assert analysis.flow_books[0].amount == Decimal("200")
+    assert analysis.allocations[0].actual == Decimal("200")
 
 
 def test_balance_cash_insufficient_is_pending(tmp_path: Path) -> None:

@@ -239,19 +239,6 @@ def handle_flow_transaction(
             ),
         )
 
-    if h_subject != flow_subject:
-        return FlowOutcome(
-            handled=True,
-            issues=(
-                _issue(
-                    transaction,
-                    "FLOW_PURPOSE_CHANGE_UNSUPPORTED",
-                    "申购/赎回同时改变了用途",
-                    "K-1 只支持同用途申赎；跨用途等 K-2 按本金计入 G",
-                ),
-            ),
-        )
-
     if other.number < 0:
         current = balances.get((other.account, h_subject, other.currency), Decimal("0"))
         if current + other.number < 0:
@@ -271,6 +258,16 @@ def handle_flow_transaction(
         kind = "redemption"
 
     amount = abs(flow_posting.number)
+    if h_subject == flow_subject:
+        adjustments = (
+            AllocationAdjustment(h_subject, other.currency, -other.number),
+        )
+    else:
+        adjustments = (
+            AllocationAdjustment(
+                flow_subject, flow_posting.currency, flow_posting.number
+            ),
+        )
     return FlowOutcome(
         handled=True,
         balance_deltas=(
@@ -284,9 +281,7 @@ def handle_flow_transaction(
                 flow_posting.number,
             ),
         ),
-        adjustments=(
-            AllocationAdjustment(h_subject, other.currency, -other.number),
-        ),
+        adjustments=adjustments,
         events=(
             FlowBookEvent(
                 date=transaction.date,
