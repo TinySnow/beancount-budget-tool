@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from budget_tool.engine import compute
+from budget_tool.report import render
 
 BASE_CONFIG = """\
 ledger: main.bean
@@ -88,6 +89,9 @@ def test_example_02_transfer_between_accounts(tmp_path: Path) -> None:
         ("Assets:Bank:Daily", "生活费"): Decimal("2000"),
         ("Assets:Bank:Savings", "储蓄"): Decimal("700"),
     }
+    text = render(analysis)
+    assert "【用途汇总】" in text
+    assert "2300.00" in text
 
 
 def test_example_03_expense_and_tracking(tmp_path: Path) -> None:

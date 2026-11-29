@@ -1,6 +1,7 @@
 """把 `Analysis` 渲染成中文文本报告或待审清单。"""
 
 import unicodedata
+from collections import defaultdict
 from decimal import Decimal
 
 from .model import Analysis
@@ -74,14 +75,23 @@ def _render_report(analysis: Analysis) -> str:
             f"统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
         ),
         "",
-        "【用途余额】",
+        "【用途汇总】",
     ]
+    purpose_totals: dict[str, Decimal] = defaultdict(Decimal)
+    for row in analysis.balances:
+        purpose_totals[row.subject] += row.amount
+    purpose_rows = [
+        (subject, _money(amount)) for subject, amount in sorted(purpose_totals.items())
+    ]
+    lines.extend(_table(("用途", "余额"), purpose_rows) if purpose_rows else ["  （无）"])
+
+    lines.extend(["", "【账户用途分布】"])
     balance_rows = [
         (row.account, row.subject, _money(row.amount)) for row in analysis.balances
     ]
     lines.extend(_table(("账户", "用途", "余额"), balance_rows) if balance_rows else ["  （无）"])
 
-    lines.extend(["", "【本期消费】"])
+    lines.extend(["", "【本期消费（自然月）】"])
     expense_rows = [
         (row.subject, _money(row.amount)) for row in analysis.expenses
     ]
@@ -103,6 +113,9 @@ def _render_report(analysis: Analysis) -> str:
             f"  默认收入类别：{config.income_category}",
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
+            "",
+            "注：当前为里程碑 2，只计算自然月消费和用途余额；"
+            "发薪周期额度、最多可花、负债和证券尚未实现。",
         ]
     )
     return "\n".join(lines) + "\n"
