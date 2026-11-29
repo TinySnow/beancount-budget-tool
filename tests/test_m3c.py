@@ -6,6 +6,7 @@ from pathlib import Path
 
 from budget_tool.chronology import order_same_day
 from budget_tool.engine import compute
+from config_util import new_config
 from budget_tool.ledger import load_ledger
 
 CONFIG = """\
@@ -31,7 +32,7 @@ def _write(tmp_path: Path, ledger: str, opening: str = "") -> Path:
     config = CONFIG
     if opening:
         config += "\nopening:\n" + textwrap.indent(opening, "  ")
-    (tmp_path / "config.yml").write_text(config, encoding="utf-8")
+    (tmp_path / "config.yml").write_text(new_config(config), encoding="utf-8")
     (tmp_path / "budget.yml").write_text(
         "periods:\n  '2026-03': {}\n", encoding="utf-8"
     )

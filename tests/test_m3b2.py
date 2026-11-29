@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from budget_tool.engine import compute
+from config_util import new_config
 from budget_tool.report import render
 
 CONFIG = """\
@@ -77,7 +78,7 @@ periods:
 
 def _write_case(tmp_path: Path) -> Path:
     (tmp_path / "main.bean").write_text(textwrap.dedent(LEDGER), encoding="utf-8")
-    (tmp_path / "config.yml").write_text(CONFIG, encoding="utf-8")
+    (tmp_path / "config.yml").write_text(new_config(CONFIG), encoding="utf-8")
     (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
     return tmp_path / "config.yml"
 

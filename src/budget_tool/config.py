@@ -1,7 +1,10 @@
 """读取并校验 `config.yml`。
 
-里程碑 1 只支持例 1 需要的主流程字段；未实现的字段如果会影响计算，
-就明确报错，不静默忽略。
+config.yml 负责“这个账本怎么读”和运行参数：
+- `ledger`：账本路径、起算日、账户声明、期初拆分；
+- `defaults` / `cycle` / `report` / `cache` / `debug`：程序运行口径。
+
+预算计划放在 `budget.yml`，不在这里。
 """
 
 from datetime import date
@@ -13,18 +16,8 @@ import yaml
 from .errors import InputError
 from .model import AccountRule, Config
 
-_TOP_LEVEL = {
-    "ledger",
-    "budgets",
-    "cutover",
-    "defaults",
-    "accounts",
-    "opening",
-    "cycle",
-    "report",
-    "cache",
-    "debug",
-}
+_TOP_LEVEL = {"ledger", "budgets", "defaults", "cycle", "report", "cache", "debug"}
+_LEDGER_KEYS = {"path", "cutover", "accounts", "opening"}
 _DEFAULT_KEYS = {
     "income_purpose",
     "expense_purpose",
@@ -64,6 +57,78 @@ def _optional_text(data: dict, key: str, default: str | None, path: Path) -> str
     return value.strip()
 
 
+def _parse_accounts(ledger: dict, path: Path) -> dict[str, AccountRule]:
+    raw_accounts = ledger.get("accounts") or {}
+    if not isinstance(raw_accounts, dict):
+        raise InputError("`ledger.accounts` 必须是映射", str(path))
+    accounts: dict[str, AccountRule] = {}
+    for account, raw in raw_accounts.items():
+        if not isinstance(account, str) or not account.startswith("Assets:"):
+            raise InputError("`ledger.accounts` 的键必须是 Assets: 开头的账户", str(path))
+        if not isinstance(raw, dict):
+            raise InputError(f"账户 `{account}` 的规则必须是映射", str(path))
+        unknown = set(raw) - _ACCOUNT_KEYS
+        if unknown:
+            raise InputError(
+                f"账户 `{account}` 未知字段：{', '.join(sorted(unknown))}", str(path)
+            )
+        fund = _optional_text(raw, "fund", None, path)
+        dibs = _optional_text(raw, "dibs", None, path)
+        debs = _optional_text(raw, "debs", None, path)
+        kind = raw.get("kind", "balance")
+        if kind not in {"balance", "flow"}:
+            raise InputError(f"账户 `{account}` 的 kind 只能是 balance 或 flow", str(path))
+        payable = raw.get("payable", kind == "balance")
+        if not isinstance(payable, bool):
+            raise InputError(f"账户 `{account}` 的 payable 必须是布尔值", str(path))
+        if kind == "flow" and payable:
+            raise InputError(f"流水账户 `{account}` 不能设置 payable: true", str(path))
+        if kind == "flow" and (dibs or debs):
+            raise InputError(f"流水账户 `{account}` 不能配置 dibs/debs", str(path))
+        if fund and (dibs or debs):
+            raise InputError(
+                f"账户 `{account}` 不要同时配置 fund 和 dibs/debs", str(path)
+            )
+        accounts[account] = AccountRule(
+            fund=fund, dibs=dibs, debs=debs, payable=payable, kind=kind
+        )
+    return accounts
+
+
+def _parse_opening(ledger: dict, path: Path) -> dict[tuple[str, str, str], Decimal]:
+    raw = ledger.get("opening") or {}
+    if not isinstance(raw, dict):
+        raise InputError("`ledger.opening` 必须是映射", str(path))
+    opening: dict[tuple[str, str, str], Decimal] = {}
+    for account, currencies in raw.items():
+        if not isinstance(account, str) or not account.startswith("Assets:"):
+            raise InputError("`ledger.opening` 的账户必须是 Assets: 开头", str(path))
+        if not isinstance(currencies, dict):
+            raise InputError(f"`ledger.opening.{account}` 必须是币种映射", str(path))
+        for currency, subjects in currencies.items():
+            if not isinstance(currency, str) or not currency.strip():
+                raise InputError(f"`ledger.opening.{account}` 的币种必须是非空字符串", str(path))
+            if not isinstance(subjects, dict):
+                raise InputError(f"`ledger.opening.{account}.{currency}` 必须是用途映射", str(path))
+            for subject, value in subjects.items():
+                if not isinstance(subject, str) or not subject.strip():
+                    raise InputError(f"`ledger.opening.{account}.{currency}` 的用途名不能为空", str(path))
+                if isinstance(value, bool):
+                    raise InputError(f"`ledger.opening.{account}.{currency}.{subject}` 不是金额", str(path))
+                try:
+                    amount = Decimal(str(value))
+                except (InvalidOperation, ValueError) as exc:
+                    raise InputError(
+                        f"`ledger.opening.{account}.{currency}.{subject}` 不是有效金额", str(path)
+                    ) from exc
+                if not amount.is_finite():
+                    raise InputError(
+                        f"`ledger.opening.{account}.{currency}.{subject}` 不是有限金额", str(path)
+                    )
+                opening[(account, currency, subject)] = amount
+    return opening
+
+
 def load_config(path: Path) -> Config:
     """读取 config.yml，返回只读配置。"""
 
@@ -74,7 +139,16 @@ def load_config(path: Path) -> Config:
     if unknown:
         raise InputError(f"未知配置字段：{', '.join(sorted(unknown))}", str(path))
 
-    ledger_raw = _required_text(data, "ledger", path)
+    ledger_data = data.get("ledger")
+    if not isinstance(ledger_data, dict):
+        raise InputError("`ledger` 必须是映射，包含 path/cutover/accounts/opening", str(path))
+    unknown = set(ledger_data) - _LEDGER_KEYS
+    if unknown:
+        raise InputError(
+            f"`ledger` 未知字段：{', '.join(sorted(unknown))}", str(path)
+        )
+
+    ledger_raw = _required_text(ledger_data, "path", path)
     budgets_raw = _required_text(data, "budgets", path)
     ledger = Path(ledger_raw)
     budgets = Path(budgets_raw)
@@ -87,17 +161,17 @@ def load_config(path: Path) -> Config:
     if not budgets.is_file():
         raise InputError("预算文件不存在", str(budgets))
 
-    cutover_raw = data.get("cutover")
+    cutover_raw = ledger_data.get("cutover")
     if isinstance(cutover_raw, date):
-        raise InputError("`cutover` 必须用引号写成字符串", str(path))
+        raise InputError("`ledger.cutover` 必须用引号写成字符串", str(path))
     if not isinstance(cutover_raw, str):
-        raise InputError("`cutover` 必须是 YYYY-MM-DD 字符串", str(path))
+        raise InputError("`ledger.cutover` 必须是 YYYY-MM-DD 字符串", str(path))
     try:
         cutover = date.fromisoformat(cutover_raw)
     except ValueError as exc:
-        raise InputError("`cutover` 必须是 YYYY-MM-DD", str(path)) from exc
+        raise InputError("`ledger.cutover` 必须是 YYYY-MM-DD", str(path)) from exc
     if cutover.day != 1:
-        raise InputError("`cutover` 必须是某月 1 日", str(path))
+        raise InputError("`ledger.cutover` 必须是某月 1 日", str(path))
 
     defaults = data.get("defaults")
     if not isinstance(defaults, dict):
@@ -128,72 +202,8 @@ def load_config(path: Path) -> Config:
         raise InputError(f"`report` 未知字段：{', '.join(sorted(unknown))}", str(path))
     currency = _required_text(report, "currency", path)
 
-    accounts_raw = data.get("accounts") or {}
-    if not isinstance(accounts_raw, dict):
-        raise InputError("`accounts` 必须是映射", str(path))
-    accounts: dict[str, AccountRule] = {}
-    for account, raw in accounts_raw.items():
-        if not isinstance(account, str) or not account.startswith("Assets:"):
-            raise InputError("`accounts` 的键必须是 Assets: 开头的账户", str(path))
-        if not isinstance(raw, dict):
-            raise InputError(f"账户 `{account}` 的规则必须是映射", str(path))
-        unknown = set(raw) - _ACCOUNT_KEYS
-        if unknown:
-            raise InputError(
-                f"账户 `{account}` 未知字段：{', '.join(sorted(unknown))}", str(path)
-            )
-        fund = _optional_text(raw, "fund", None, path)
-        dibs = _optional_text(raw, "dibs", None, path)
-        debs = _optional_text(raw, "debs", None, path)
-        kind = raw.get("kind", "balance")
-        if kind not in {"balance", "flow"}:
-            raise InputError(f"账户 `{account}` 的 kind 只能是 balance 或 flow", str(path))
-        payable = raw.get("payable", kind == "balance")
-        if not isinstance(payable, bool):
-            raise InputError(f"账户 `{account}` 的 payable 必须是布尔值", str(path))
-        if kind == "flow" and payable:
-            raise InputError(f"流水账户 `{account}` 不能设置 payable: true", str(path))
-        if kind == "flow" and (dibs or debs):
-            raise InputError(f"流水账户 `{account}` 不能配置 dibs/debs", str(path))
-        if fund and (dibs or debs):
-            raise InputError(
-                f"账户 `{account}` 不要同时配置 fund 和 dibs/debs", str(path)
-            )
-        accounts[account] = AccountRule(
-            fund=fund, dibs=dibs, debs=debs, payable=payable, kind=kind
-        )
-
-    opening_raw = data.get("opening") or {}
-    if not isinstance(opening_raw, dict):
-        raise InputError("`opening` 必须是映射", str(path))
-    opening: dict[tuple[str, str, str], Decimal] = {}
-    for account, currencies in opening_raw.items():
-        if not isinstance(account, str) or not account.startswith("Assets:"):
-            raise InputError("`opening` 的账户必须是 Assets: 开头", str(path))
-        if not isinstance(currencies, dict):
-            raise InputError(f"`opening.{account}` 必须是币种映射", str(path))
-        for currency, subjects in currencies.items():
-            if not isinstance(currency, str) or not currency.strip():
-                raise InputError(f"`opening.{account}` 的币种必须是非空字符串", str(path))
-            if not isinstance(subjects, dict):
-                raise InputError(f"`opening.{account}.{currency}` 必须是用途映射", str(path))
-            for subject, value in subjects.items():
-                if not isinstance(subject, str) or not subject.strip():
-                    raise InputError(f"`opening.{account}.{currency}` 的用途名不能为空", str(path))
-                if isinstance(value, bool):
-                    raise InputError(f"`opening.{account}.{currency}.{subject}` 不是金额", str(path))
-                try:
-                    amount = Decimal(str(value))
-                except (InvalidOperation, ValueError) as exc:
-                    raise InputError(
-                        f"`opening.{account}.{currency}.{subject}` 不是有效金额", str(path)
-                    ) from exc
-                if not amount.is_finite():
-                    raise InputError(
-                        f"`opening.{account}.{currency}.{subject}` 不是有限金额", str(path)
-                    )
-                opening[(account, currency, subject)] = amount
-
+    accounts = _parse_accounts(ledger_data, path)
+    opening = _parse_opening(ledger_data, path)
     for account in opening:
         rule = accounts.get(account)
         if rule is not None and rule.kind == "flow":

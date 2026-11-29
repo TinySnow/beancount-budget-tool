@@ -1,6 +1,8 @@
-ledger: main.bean
+ledger:
+  path: main.bean
+  cutover: '2026-10-01'
+
 budgets: budget.yml
-cutover: '2026-10-01'
 
 defaults:
   income_purpose: 自由资金

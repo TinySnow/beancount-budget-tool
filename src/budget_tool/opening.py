@@ -21,6 +21,7 @@ def render_opening_template(config_path: Path) -> str:
         f"# 起算日：{config.cutover:%Y-%m-%d}",
         "# 每个账户、每个币种的用途金额合计，必须等于该账户的真实余额。",
         "# 下面只给骨架和实际余额，用途由你自己填；工具不会猜。",
+        "# 把下面的 `opening:` 粘贴到 config.yml 的 `ledger:` 下面，保持两格缩进。",
         "",
     ]
     for issue in issues:
@@ -32,13 +33,13 @@ def render_opening_template(config_path: Path) -> str:
         if amount != 0
     ]
     if not visible:
-        lines.append("opening: {}")
+        lines.append("  opening: {}")
         return "\n".join(lines) + "\n"
 
-    lines.append("opening:")
+    lines.append("  opening:")
     for account, currency, amount in visible:
-        lines.append(f"  {account}:")
-        lines.append(f"    {currency}:")
-        lines.append(f"      # 实际余额 {amount}")
-        lines.append("      # 用途名: '金额'")
+        lines.append(f"    {account}:")
+        lines.append(f"      {currency}:")
+        lines.append(f"        # 实际余额 {amount}")
+        lines.append("        # 用途名: '金额'")
     return "\n".join(lines) + "\n"

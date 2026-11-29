@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from budget_tool.engine import compute
+from config_util import new_config
 
 CONFIG = """\
 ledger: main.bean
@@ -55,7 +56,7 @@ option "operating_currency" "CNY"
 
 def test_same_day_chain_is_reordered(tmp_path: Path) -> None:
     (tmp_path / "main.bean").write_text(textwrap.dedent(LEDGER), encoding="utf-8")
-    (tmp_path / "config.yml").write_text(CONFIG, encoding="utf-8")
+    (tmp_path / "config.yml").write_text(new_config(CONFIG), encoding="utf-8")
     (tmp_path / "budget.yml").write_text(
         "periods:\n  '2026-03': {}\n", encoding="utf-8"
     )
@@ -100,8 +101,10 @@ def test_same_day_liability_creation_before_repayment(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (tmp_path / "config.yml").write_text(
-        CONFIG.replace("  Assets:Bank:A:", "  Assets:Bank:").replace(
-            "      自由资金: '1000'", "      生活费: '1000'"
+        new_config(
+            CONFIG.replace("  Assets:Bank:A:", "  Assets:Bank:").replace(
+                "      自由资金: '1000'", "      生活费: '1000'"
+            )
         ),
         encoding="utf-8",
     )

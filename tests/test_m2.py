@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from budget_tool.engine import compute
+from config_util import new_config
 from budget_tool.report import render
 
 BASE_CONFIG = """\
@@ -45,7 +46,7 @@ def _write_case(
             "\ncycle:\n",
             "\nopening:\n" + textwrap.indent(opening, "  ") + "\ncycle:\n",
         )
-    (tmp_path / "config.yml").write_text(config, encoding="utf-8")
+    (tmp_path / "config.yml").write_text(new_config(config), encoding="utf-8")
     (tmp_path / "budget.yml").write_text(budget, encoding="utf-8")
     return tmp_path / "config.yml"
 
