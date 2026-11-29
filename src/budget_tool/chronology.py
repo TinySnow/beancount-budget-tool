@@ -62,10 +62,21 @@ def _order_value(transaction: Transaction) -> Decimal:
 def _order_group(group: list[Transaction]) -> list[Transaction]:
     providers: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     consumers: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    liability_providers: dict[tuple[str, str], list[int]] = defaultdict(list)
+    liability_consumers: dict[tuple[str, str], list[int]] = defaultdict(list)
 
     for index, transaction in enumerate(group):
         for posting in transaction.postings:
-            if posting.root != "Assets" or posting.number == 0:
+            if posting.number == 0:
+                continue
+            if posting.root == "Liabilities":
+                key = (posting.account, posting.currency)
+                target = (
+                    liability_providers if posting.number < 0 else liability_consumers
+                )
+                target[key].append(index)
+                continue
+            if posting.root != "Assets":
                 continue
             raw = posting.meta.get("fund")
             if not isinstance(raw, str) or not raw.strip() or raw.strip() == "-":
@@ -82,6 +93,11 @@ def _order_group(group: list[Transaction]) -> list[Transaction]:
     edges: dict[int, set[int]] = defaultdict(set)
     for key, consumer_indices in consumers.items():
         for provider_index in providers.get(key, []):
+            for consumer_index in consumer_indices:
+                if provider_index != consumer_index:
+                    edges[provider_index].add(consumer_index)
+    for key, consumer_indices in liability_consumers.items():
+        for provider_index in liability_providers.get(key, []):
             for consumer_index in consumer_indices:
                 if provider_index != consumer_index:
                     edges[provider_index].add(consumer_index)
