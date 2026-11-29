@@ -75,8 +75,54 @@ def _render_report(analysis: Analysis) -> str:
             f"统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
         ),
         "",
-        "【用途汇总】",
     ]
+
+    if analysis.cap is None:
+        lines.append("【限额目标】")
+        lines.append("  周期未开始（budget.yml 里还没有 YYYY-MM-DD 周期键）")
+    else:
+        end_text = (
+            f"{analysis.cap.end:%Y-%m-%d}"
+            if analysis.cap.end is not None
+            else "未结束"
+        )
+        lines.append("【限额目标】")
+        lines.append(
+            f"  限额周期：{analysis.cap.start:%Y-%m-%d} ~ {end_text}"
+            f"（统计到 {analysis.as_of:%Y-%m-%d}）"
+        )
+        if analysis.limits:
+            limit_rows = [
+                (
+                    row.subject,
+                    "—" if row.plan is None else _money(row.plan),
+                    _money(row.carryover),
+                    _money(row.spent),
+                    "—" if row.theoretical is None else _money(row.theoretical),
+                    _money(row.actual),
+                    "—" if row.max_spendable is None else _money(row.max_spendable),
+                    row.status,
+                )
+                for row in analysis.limits
+            ]
+            lines.extend(
+                _table(
+                    ("科目", "计划上限", "结转", "本期已花", "理论剩余", "实际剩余", "最多可花", "状态"),
+                    limit_rows,
+                )
+            )
+            notes = []
+            for row in analysis.limits:
+                if row.overspend:
+                    notes.append(f"超支：{row.subject} {_money(row.overspend)}")
+                if row.cash_shortfall:
+                    notes.append(f"现金缺口：{row.subject} {_money(row.cash_shortfall)}")
+            if notes:
+                lines.append("  " + "；".join(notes))
+        else:
+            lines.append("  （没有设上限的科目）")
+
+    lines.extend(["", "【用途汇总】"])
     purpose_totals: dict[str, Decimal] = defaultdict(Decimal)
     for row in analysis.balances:
         purpose_totals[row.subject] += row.amount
@@ -135,8 +181,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
-            "注：当前为里程碑 2.5，只计算自然月消费、用途余额、负债和预算外；"
-            "发薪周期额度、最多可花和证券尚未实现。",
+            "注：当前为里程碑 3，已计算限额周期与最多可花；"
+            "增值目标、证券、查询导出和终端界面尚未实现。",
         ]
     )
     return "\n".join(lines) + "\n"

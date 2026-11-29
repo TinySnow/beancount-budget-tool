@@ -13,14 +13,18 @@ from .ledger import Transaction, load_ledger
 from .model import (
     Analysis,
     BalanceRow,
+    CapInfo,
     DebtRow,
     ExpenseRow,
+    FlowEvent,
     Issue,
+    LimitRow,
     Slice,
     Source,
     TrackingRow,
     UnbudgetedRow,
 )
+from .periods import CapPeriod, cap_at, expense_targets
 from .plan import load_plan
 from .tags import parse_tag, parse_tracking
 
@@ -233,12 +237,14 @@ def _apply_income(
 
 def _apply_expense(
     legs: list[_Leg],
+    day: date,
     config,
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
     unbudgeted: dict[tuple[str, str], Decimal],
     expenses: dict[tuple[str, str], Decimal],
     tracking: dict[tuple[str, str], Decimal],
+    events: list[FlowEvent],
 ) -> Decimal:
     assets = [leg for leg in legs if leg.root == "Assets"]
     outgoing = [leg for leg in legs if leg.root == "Expenses"]
@@ -260,11 +266,18 @@ def _apply_expense(
 
     if not _is_boundary(expense_slices):
         for item in expense_slices:
-            expenses[(item.name, expense.currency)] += (
-                item.amount if expense.number >= 0 else -item.amount
-            )
+            amount = item.amount if expense.number >= 0 else -item.amount
+            expenses[(item.name, expense.currency)] += amount
+            if amount != 0:
+                events.append(
+                    FlowEvent(day, "expense", item.name, expense.currency, amount)
+                )
     for name in expense.tracking:
         tracking[(name, expense.currency)] += expense.number
+        if expense.number != 0:
+            events.append(
+                FlowEvent(day, "tracking", name, expense.currency, expense.number)
+            )
 
     if expense.explicit is None:
         return sum(_signed(expense_slices, expense.number))
@@ -273,10 +286,12 @@ def _apply_expense(
 
 def _apply_card_purchase(
     legs: list[_Leg],
+    day: date,
     config,
     expenses: dict[tuple[str, str], Decimal],
     tracking: dict[tuple[str, str], Decimal],
     debts: dict[tuple[str, str], Decimal],
+    events: list[FlowEvent],
 ) -> Decimal:
     """刷卡消费：消费类别计一次，负债科目记责任；没有资产现金变动。"""
 
@@ -295,11 +310,18 @@ def _apply_card_purchase(
     expense_slices = expense.explicit or _full(config.expense_category, expense.number)
     if not _is_boundary(expense_slices):
         for item in expense_slices:
-            expenses[(item.name, expense.currency)] += (
-                item.amount if expense.number >= 0 else -item.amount
-            )
+            amount = item.amount if expense.number >= 0 else -item.amount
+            expenses[(item.name, expense.currency)] += amount
+            if amount != 0:
+                events.append(
+                    FlowEvent(day, "expense", item.name, expense.currency, amount)
+                )
     for name in expense.tracking:
         tracking[(name, expense.currency)] += expense.number
+        if expense.number != 0:
+            events.append(
+                FlowEvent(day, "tracking", name, expense.currency, expense.number)
+            )
 
     if not _is_boundary(liability.explicit):
         liability_slices = liability.explicit or _full(
@@ -315,12 +337,14 @@ def _apply_card_purchase(
 
 def _apply_debt(
     legs: list[_Leg],
+    day: date,
     config,
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
     unbudgeted: dict[tuple[str, str], Decimal],
     debts: dict[tuple[str, str], Decimal],
     debt_totals: dict[str, Decimal],
+    events: list[FlowEvent],
 ) -> None:
     """资产和负债之间：还债或借入。"""
 
@@ -363,8 +387,14 @@ def _apply_debt(
         debts[(item.name, liability.currency)] = new_balance
         if delta > 0:
             debt_totals["borrowed"] += delta
+            events.append(
+                FlowEvent(day, "debt_borrowed", item.name, liability.currency, delta)
+            )
         elif delta < 0:
             debt_totals["repaid"] += -delta
+            events.append(
+                FlowEvent(day, "debt_repaid", item.name, liability.currency, -delta)
+            )
 
 
 def _nonzero_subjects(
@@ -516,6 +546,7 @@ def _apply(
     tracking: dict[tuple[str, str], Decimal],
     debts: dict[tuple[str, str], Decimal],
     debt_totals: dict[str, Decimal],
+    events: list[FlowEvent],
 ) -> tuple[Decimal, Decimal]:
     for key in ("fund", "budget", "tracking"):
         if key in transaction.meta:
@@ -534,20 +565,71 @@ def _apply(
     legs = _parse_legs(transaction, config.currency)
     roots = {leg.root for leg in legs}
     if roots == {"Assets", "Income"}:
-        return _apply_income(legs, config, balances, actual, unbudgeted), Decimal("0")
+        income_default = _apply_income(legs, config, balances, actual, unbudgeted)
+        if income_default != 0:
+            events.append(
+                FlowEvent(
+                    transaction.date,
+                    "income_default",
+                    config.income_category,
+                    config.currency,
+                    income_default,
+                )
+            )
+        return income_default, Decimal("0")
     if roots == {"Assets", "Expenses"}:
         expense_default = _apply_expense(
-            legs, config, balances, actual, unbudgeted, expenses, tracking
+            legs,
+            transaction.date,
+            config,
+            balances,
+            actual,
+            unbudgeted,
+            expenses,
+            tracking,
+            events,
         )
+        if expense_default != 0:
+            events.append(
+                FlowEvent(
+                    transaction.date,
+                    "expense_default",
+                    config.expense_category,
+                    config.currency,
+                    expense_default,
+                )
+            )
         return Decimal("0"), expense_default
     if roots == {"Assets"}:
         _apply_transfer(legs, balances, actual, unbudgeted)
         return Decimal("0"), Decimal("0")
     if roots == {"Expenses", "Liabilities"}:
-        expense_default = _apply_card_purchase(legs, config, expenses, tracking, debts)
+        expense_default = _apply_card_purchase(
+            legs, transaction.date, config, expenses, tracking, debts, events
+        )
+        if expense_default != 0:
+            events.append(
+                FlowEvent(
+                    transaction.date,
+                    "expense_default",
+                    config.expense_category,
+                    config.currency,
+                    expense_default,
+                )
+            )
         return Decimal("0"), expense_default
     if roots == {"Assets", "Liabilities"}:
-        _apply_debt(legs, config, balances, actual, unbudgeted, debts, debt_totals)
+        _apply_debt(
+            legs,
+            transaction.date,
+            config,
+            balances,
+            actual,
+            unbudgeted,
+            debts,
+            debt_totals,
+            events,
+        )
         return Decimal("0"), Decimal("0")
     raise RuleError(
         "SHAPE_UNSUPPORTED",
@@ -619,6 +701,141 @@ def _opening_issues(
     return tuple(issues)
 
 
+def _debs_cash(
+    balances: dict[tuple[str, str, str], Decimal], config
+) -> Decimal:
+    """默认支出用途在可支付账户里的现金。"""
+
+    total = Decimal("0")
+    for (account, subject, currency), amount in balances.items():
+        if subject != config.expense_purpose or currency != config.currency:
+            continue
+        rule = config.accounts.get(account)
+        if rule is not None and not rule.payable:
+            continue
+        total += amount
+    return total
+
+
+def _category_spent(
+    events: list[FlowEvent],
+    subject: str,
+    currency: str,
+    start: date,
+    as_of: date,
+) -> Decimal:
+    """某类别（含子类）在一个窗口内的净消费。"""
+
+    return sum(
+        (
+            event.amount
+            for event in events
+            if event.kind == "expense"
+            and event.currency == currency
+            and start <= event.date <= as_of
+            and (event.subject == subject or event.subject.startswith(subject + "."))
+        ),
+        Decimal("0"),
+    )
+
+
+def _limit_rows(
+    plan,
+    cap: CapPeriod,
+    as_of: date,
+    events: list[FlowEvent],
+    config,
+    balances: dict[tuple[str, str, str], Decimal],
+    debs_now: Decimal,
+    debs_start: Decimal,
+) -> tuple[tuple[LimitRow, ...], tuple[Issue, ...]]:
+    """按当前周期生成限额五列；null 目标和用途目标先待审。"""
+
+    targets = expense_targets(plan, cap.start)
+    fund_subjects = {subject for (_account, subject, _currency) in balances}
+    categories = {event.subject for event in events if event.kind == "expense"}
+    rows: list[LimitRow] = []
+    issues: list[Issue] = []
+    at = Source(str(config.path), 0)
+
+    for subject, target in sorted(targets.items()):
+        if target.kind == "null":
+            issues.append(
+                Issue(
+                    code="TARGET_NULL",
+                    at=at,
+                    problem="这个限额目标写了 null，还没决定",
+                    evidence=f"`expense_targets.{subject}` 是 null",
+                    fix=f"把 `{subject}` 改成金额，或改成 `not_assessed`",
+                    after="确定后即可计算最多可花",
+                )
+            )
+            continue
+        is_category = subject in categories or any(
+            name.startswith(subject + ".") for name in categories
+        )
+        if subject in fund_subjects and not is_category:
+            issues.append(
+                Issue(
+                    code="TARGET_PURPOSE_UNSUPPORTED",
+                    at=at,
+                    problem="当前小步只支持给消费类别设限额，还不支持给用途设限额",
+                    evidence=f"`expense_targets.{subject}` 指向的是用途",
+                    fix=f"先给对应的消费类别设上限，或等用途限额这一小步",
+                    after="用途限额实现后可计算",
+                )
+            )
+            continue
+
+        spent = _category_spent(events, subject, config.currency, cap.start, as_of)
+        carryover = debs_start
+        if target.kind == "not_assessed":
+            rows.append(
+                LimitRow(
+                    subject=subject,
+                    currency=config.currency,
+                    plan=None,
+                    spent=spent,
+                    theoretical=None,
+                    actual=debs_now,
+                    max_spendable=None,
+                    carryover=carryover,
+                    overspend=Decimal("0"),
+                    cash_shortfall=Decimal("0"),
+                    status="不考核",
+                )
+            )
+            continue
+
+        plan_amount = target.amount or Decimal("0")
+        theoretical = plan_amount - spent
+        max_spendable = max(Decimal("0"), min(theoretical, debs_now))
+        overspend = max(Decimal("0"), -theoretical)
+        cash_shortfall = max(Decimal("0"), -debs_now)
+        if overspend > 0:
+            status = "超支"
+        elif cash_shortfall > 0:
+            status = "现金缺口"
+        else:
+            status = "正常"
+        rows.append(
+            LimitRow(
+                subject=subject,
+                currency=config.currency,
+                plan=plan_amount,
+                spent=spent,
+                theoretical=theoretical,
+                actual=debs_now,
+                max_spendable=max_spendable,
+                carryover=carryover,
+                overspend=overspend,
+                cash_shortfall=cash_shortfall,
+                status=status,
+            )
+        )
+    return tuple(rows), tuple(issues)
+
+
 def _pending(
     config,
     plan,
@@ -639,6 +856,9 @@ def _pending(
         tracking=(),
         debts=(),
         unbudgeted=(),
+        events=(),
+        cap=None,
+        limits=(),
         income_default=Decimal("0"),
         expense_default=Decimal("0"),
         debt_borrowed=Decimal("0"),
@@ -648,7 +868,7 @@ def _pending(
 
 
 def compute(config_path: Path, month: str) -> Analysis:
-    """读入三份输入，算出一个月的用途余额和消费。"""
+    """读入三份输入，算出一个月的用途余额、消费和限额。"""
 
     config = load_config(Path(config_path))
     plan = load_plan(config.budgets)
@@ -677,13 +897,19 @@ def compute(config_path: Path, month: str) -> Analysis:
     tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     debts: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     debt_totals = {"borrowed": Decimal("0"), "repaid": Decimal("0")}
-    income_default = Decimal("0")
-    expense_default = Decimal("0")
+    events: list[FlowEvent] = []
     issues: list[Issue] = []
 
+    cap = cap_at(plan, as_of)
+    cap_start_debs: Decimal | None = None
+    if cap is not None and cap.start <= config.cutover:
+        cap_start_debs = _debs_cash(balances, config)
+
     for transaction in transactions:
+        if cap is not None and cap_start_debs is None and transaction.date >= cap.start:
+            cap_start_debs = _debs_cash(balances, config)
         try:
-            income_delta, expense_delta = _apply(
+            _apply(
                 transaction,
                 config,
                 balances,
@@ -693,9 +919,8 @@ def compute(config_path: Path, month: str) -> Analysis:
                 tracking,
                 debts,
                 debt_totals,
+                events,
             )
-            income_default += income_delta
-            expense_default += expense_delta
         except RuleError as error:
             issues.append(_issue(transaction, error))
             break
@@ -720,16 +945,6 @@ def compute(config_path: Path, month: str) -> Analysis:
         for (account, subject, currency), amount in sorted(balances.items())
         if amount != 0
     )
-    expense_rows = tuple(
-        ExpenseRow(subject=subject, currency=currency, amount=amount)
-        for (subject, currency), amount in sorted(expenses.items())
-        if amount != 0
-    )
-    tracking_rows = tuple(
-        TrackingRow(name=name, currency=currency, amount=amount)
-        for (name, currency), amount in sorted(tracking.items())
-        if amount != 0
-    )
     debt_rows = tuple(
         DebtRow(subject=subject, currency=currency, amount=amount)
         for (subject, currency), amount in sorted(debts.items())
@@ -740,6 +955,59 @@ def compute(config_path: Path, month: str) -> Analysis:
         for (account, currency), amount in sorted(unbudgeted.items())
         if amount != 0
     )
+
+    month_expenses: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    month_tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    month_income_default = Decimal("0")
+    month_expense_default = Decimal("0")
+    month_borrowed = Decimal("0")
+    month_repaid = Decimal("0")
+    for event in events:
+        if not (start <= event.date <= as_of):
+            continue
+        if event.kind == "expense":
+            month_expenses[(event.subject, event.currency)] += event.amount
+        elif event.kind == "tracking":
+            month_tracking[(event.subject, event.currency)] += event.amount
+        elif event.kind == "income_default":
+            month_income_default += event.amount
+        elif event.kind == "expense_default":
+            month_expense_default += event.amount
+        elif event.kind == "debt_borrowed":
+            month_borrowed += event.amount
+        elif event.kind == "debt_repaid":
+            month_repaid += event.amount
+
+    expense_rows = tuple(
+        ExpenseRow(subject=subject, currency=currency, amount=amount)
+        for (subject, currency), amount in sorted(month_expenses.items())
+        if amount != 0
+    )
+    tracking_rows = tuple(
+        TrackingRow(name=name, currency=currency, amount=amount)
+        for (name, currency), amount in sorted(month_tracking.items())
+        if amount != 0
+    )
+
+    limits: tuple[LimitRow, ...] = ()
+    cap_info: CapInfo | None = None
+    if cap is not None:
+        debs_now = _debs_cash(balances, config)
+        debs_start = cap_start_debs if cap_start_debs is not None else debs_now
+        limits, limit_issues = _limit_rows(
+            plan,
+            cap,
+            as_of,
+            events,
+            config,
+            balances,
+            debs_now,
+            debs_start,
+        )
+        if limit_issues:
+            return _pending(config, plan, start, end, as_of, limit_issues)
+        cap_info = CapInfo(start=cap.start, end=cap.end)
+
     return Analysis(
         status="certified",
         config=config,
@@ -752,9 +1020,12 @@ def compute(config_path: Path, month: str) -> Analysis:
         tracking=tracking_rows,
         debts=debt_rows,
         unbudgeted=unbudgeted_rows,
-        income_default=income_default,
-        expense_default=expense_default,
-        debt_borrowed=debt_totals["borrowed"],
-        debt_repaid=debt_totals["repaid"],
+        events=tuple(events),
+        cap=cap_info,
+        limits=limits,
+        income_default=month_income_default,
+        expense_default=month_expense_default,
+        debt_borrowed=month_borrowed,
+        debt_repaid=month_repaid,
         issues=(),
     )

@@ -58,11 +58,31 @@ class Config:
 
 
 @dataclass(frozen=True)
+class Target:
+    """计划值：真实金额、未决定（null）或明确不考核。"""
+
+    kind: str
+    amount: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class PeriodRule:
+    """budget.yml 的一条计划条目。"""
+
+    key: str
+    date: date
+    is_month: bool
+    allocation: dict[str, Target]
+    expense: dict[str, Target]
+
+
+@dataclass(frozen=True)
 class Plan:
-    """内容化配置。里程碑 1 只校验周期键，不计算目标。"""
+    """内容化配置：预声明用途与按日期排序的计划条目。"""
 
     path: Path
-    periods: dict[str, dict]
+    purposes: tuple[str, ...]
+    rules: tuple[PeriodRule, ...]
 
 
 @dataclass(frozen=True)
@@ -112,6 +132,42 @@ class UnbudgetedRow:
 
 
 @dataclass(frozen=True)
+class FlowEvent:
+    """按日期记录的报告事件，用于按周期切片。"""
+
+    date: date
+    kind: str
+    subject: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class CapInfo:
+    """限额周期；end 为 None 表示周期还没结束。"""
+
+    start: date
+    end: date | None
+
+
+@dataclass(frozen=True)
+class LimitRow:
+    """一个限额目标的计划、实际和最多可花。"""
+
+    subject: str
+    currency: str
+    plan: Decimal | None
+    spent: Decimal
+    theoretical: Decimal | None
+    actual: Decimal
+    max_spendable: Decimal | None
+    carryover: Decimal
+    overspend: Decimal
+    cash_shortfall: Decimal
+    status: str
+
+
+@dataclass(frozen=True)
 class Issue:
     """一条待审问题，固定包含四段说明。"""
 
@@ -141,6 +197,9 @@ class Analysis:
     tracking: tuple[TrackingRow, ...]
     debts: tuple[DebtRow, ...]
     unbudgeted: tuple[UnbudgetedRow, ...]
+    events: tuple[FlowEvent, ...]
+    cap: CapInfo | None
+    limits: tuple[LimitRow, ...]
     income_default: Decimal
     expense_default: Decimal
     debt_borrowed: Decimal
