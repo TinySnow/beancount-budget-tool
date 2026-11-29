@@ -1,0 +1,169 @@
+"""里程碑 3c：同日顺序、多腿收入、零金额和混合收入负债。"""
+
+import textwrap
+from decimal import Decimal
+from pathlib import Path
+
+from budget_tool.chronology import order_same_day
+from budget_tool.engine import compute
+from budget_tool.ledger import load_ledger
+
+CONFIG = """\
+ledger: main.bean
+budgets: budget.yml
+cutover: '2026-03-01'
+
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+
+cycle:
+  mode: month
+
+report:
+  currency: CNY
+"""
+
+
+def _write(tmp_path: Path, ledger: str, opening: str = "") -> Path:
+    (tmp_path / "main.bean").write_text(textwrap.dedent(ledger), encoding="utf-8")
+    config = CONFIG
+    if opening:
+        config += "\nopening:\n" + textwrap.indent(opening, "  ")
+    (tmp_path / "config.yml").write_text(config, encoding="utf-8")
+    (tmp_path / "budget.yml").write_text(
+        "periods:\n  '2026-03': {}\n", encoding="utf-8"
+    )
+    return tmp_path / "config.yml"
+
+
+def test_budget_order_sorts_marked_transaction_first(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:A CNY
+            2026-01-01 open Assets:B CNY
+            2026-01-01 open Assets:C CNY
+            2026-01-01 open Assets:D CNY
+            2026-01-01 open Equity:Init CNY
+
+            2026-02-28 * "期初"
+              Assets:A 1000 CNY
+              Equity:Init -1000 CNY
+
+            2026-03-10 * "先写的交易"
+              Assets:C -100 CNY
+                fund: "自由资金"
+              Assets:D 100 CNY
+                fund: "自由资金"
+
+            2026-03-10 * "后写但先执行"
+              budget-order: -1
+              Assets:A -100 CNY
+                fund: "自由资金"
+              Assets:B 100 CNY
+                fund: "自由资金"
+            """
+        ),
+        encoding="utf-8",
+    )
+    transactions, _opening, _issues = load_ledger(
+        tmp_path / "main.bean",
+        __import__("datetime").date(2026, 3, 1),
+        __import__("datetime").date(2026, 3, 31),
+        "CNY",
+    )
+
+    ordered = order_same_day(transactions)
+
+    assert ordered[0].narration == "后写但先执行"
+
+
+def test_zero_amount_transaction_is_ignored(tmp_path: Path) -> None:
+    config = _write(
+        tmp_path,
+        """\
+        option "operating_currency" "CNY"
+        2026-03-01 open Assets:Cash CNY
+        2026-03-01 open Income:Cashback CNY
+
+        2026-03-02 * "活动赠送"
+          Assets:Cash 0.00 CNY
+          Income:Cashback -0.00 CNY
+        """,
+    )
+
+    analysis = compute(config, "2026-03")
+
+    assert analysis.status == "certified"
+    assert analysis.balances == ()
+
+
+def test_multi_asset_income(tmp_path: Path) -> None:
+    config = _write(
+        tmp_path,
+        """\
+        option "operating_currency" "CNY"
+        2026-01-01 open Assets:A CNY
+        2026-01-01 open Assets:B CNY
+        2026-01-01 open Equity:Init CNY
+        2026-01-01 open Income:Finance CNY
+
+        2026-02-28 * "期初"
+          Assets:A 1000 CNY
+          Equity:Init -1000 CNY
+
+        2026-03-10 * "赎回"
+          Assets:A -100 CNY
+            fund: "投资"
+          Assets:B 110 CNY
+            fund: "投资"
+          Income:Finance -10 CNY
+            budget: "投资"
+        """,
+        opening="""\
+        Assets:A:
+          CNY:
+            投资: '1000'
+        """,
+    )
+
+    analysis = compute(config, "2026-03")
+
+    assert analysis.status == "certified"
+    balances = {(row.account, row.subject): row.amount for row in analysis.balances}
+    assert balances == {
+        ("Assets:A", "投资"): Decimal("900"),
+        ("Assets:B", "投资"): Decimal("110"),
+    }
+
+
+def test_income_with_liability(tmp_path: Path) -> None:
+    config = _write(
+        tmp_path,
+        """\
+        option "operating_currency" "CNY"
+        2026-03-01 open Assets:Bank:Daily CNY
+        2026-03-01 open Liabilities:Payable CNY
+        2026-03-01 open Income:Work CNY
+
+        2026-03-12 * "差旅报销"
+          Assets:Bank:Daily 480 CNY
+            fund: "生活费"
+          Liabilities:Payable -240 CNY
+            budget: "同事差旅费"
+          Income:Work -240 CNY
+            budget: "自由资金"
+        """,
+    )
+
+    analysis = compute(config, "2026-03")
+
+    assert analysis.status == "certified"
+    balances = {(row.account, row.subject): row.amount for row in analysis.balances}
+    assert balances == {("Assets:Bank:Daily", "生活费"): Decimal("480")}
+    assert {(row.subject, row.amount) for row in analysis.debts} == {
+        ("同事差旅费", Decimal("240"))
+    }
