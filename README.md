@@ -4,6 +4,23 @@
 
 当前阶段：**里程碑 4e（v6 月度对比）**。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分，以及只读 TUI、账本热更新、JSON 导出和 v6 月度对比；查询界面还没做。现金流量表等以后再说。
 
+## 可执行文件
+
+GitHub Actions 会在每次 push 时构建独立可执行文件：
+
+- `budget-tool-windows-x64`：Windows 免安装，运行 `budget-tool.exe`；
+- `budget-tool-macos-arm64` / `budget-tool-macos-x64`：macOS 单文件。
+
+Windows 示例：
+
+```powershell
+.\budget-tool.exe report --config .\config.yml --month 2025-11
+.\budget-tool.exe issues --config .\config.yml --month 2025-12
+.\budget-tool.exe tui --config .\config.yml --month 2025-11
+```
+
+TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
+
 ## 三份输入
 
 - 账本：只读，include 和 glob 交给官方 Beancount 解析器。
