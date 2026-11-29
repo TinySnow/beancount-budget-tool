@@ -168,3 +168,45 @@ def test_income_with_liability(tmp_path: Path) -> None:
     assert {(row.subject, row.amount) for row in analysis.debts} == {
         ("同事差旅费", Decimal("240"))
     }
+
+
+def test_first_pad_initializes_new_asset(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Wallet CNY
+            2026-01-01 open Equity:Init CNY
+
+            2026-03-31 pad Assets:Wallet Equity:Init
+            2026-04-01 balance Assets:Wallet 71.31 CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        """\
+ledger:
+  path: main.bean
+  cutover: '2026-03-01'
+  opening: {}
+budgets: budget.yml
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+cycle:
+  mode: month
+report:
+  currency: CNY
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text("periods:\n  '2026-03': {}\n", encoding="utf-8")
+
+    analysis = compute(tmp_path / "config.yml", "2026-03")
+
+    assert analysis.status == "certified"
+    assert [(row.account, row.subject, row.amount) for row in analysis.balances] == [
+        ("Assets:Wallet", "自由资金", Decimal("71.31"))
+    ]

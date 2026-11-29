@@ -764,6 +764,31 @@ def _security_fund(config, leg: _Leg) -> str:
     return fund
 
 
+def _security_lot_details(
+    holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]],
+    account: str,
+    symbol: str,
+) -> tuple[str, ...]:
+    lines = ["交易前现有证券持仓："]
+    matches = [
+        (key, value)
+        for key, value in holdings.items()
+        if key[0] == account and key[1] == symbol and value[0] != 0
+    ]
+    if not matches:
+        lines.append("  （无持仓）")
+    for (key_account, key_symbol, fund, currency, cost_date, cost_number), (
+        quantity,
+        cost,
+    ) in sorted(matches):
+        lines.append(
+            f"  {fund}  {cost_date:%Y-%m-%d}  成本 {_money_text(cost_number)} "
+            f"× {_money_text(quantity)}  合计 {_money_text(cost)} {currency}"
+        )
+    lines.append("请检查卖出 fund 是否和买入时的 fund 一致。")
+    return tuple(lines)
+
+
 def _apply_security_split(
     security_legs: list[_Leg],
     transaction: Transaction,
@@ -826,6 +851,9 @@ def _apply_security_split(
             "SECURITIES_LOT_MISSING",
             "拆分的旧成本批次不存在或数量不足",
             "检查旧成本日期和成本价",
+            details=_security_lot_details(
+                holdings, old.account, old.currency
+            ),
         )
     remaining = old_quantity - abs(old.number)
     if remaining == 0:
@@ -1068,6 +1096,9 @@ def _apply_securities(
                 "SECURITIES_LOT_MISSING",
                 "卖出的成本批次不存在或数量不足",
                 f"检查 {leg.currency} 的成本日期/成本价是否和买入一致",
+                details=_security_lot_details(
+                    holdings, leg.account, leg.currency
+                ),
             )
         new_quantity = old_quantity - quantity
         if new_quantity == 0:
@@ -1099,6 +1130,52 @@ def _apply_securities(
     key = (security.account, security.currency, fund, config.currency)
     realized[key] = realized.get(key, Decimal("0")) + gain
     return Decimal("0"), fee_default
+
+def _apply_pad(
+    transaction: Transaction,
+    config,
+    balances: dict[tuple[str, str, str], Decimal],
+    actual: dict[tuple[str, str], Decimal],
+) -> tuple[Decimal, Decimal]:
+    """首次初始化 pad：等价于给新资产坐标指定默认用途。"""
+
+    assets = [posting for posting in transaction.postings if posting.root == "Assets"]
+    equity = [posting for posting in transaction.postings if posting.root == "Equity"]
+    if (
+        len(transaction.postings) != 2
+        or len(assets) != 1
+        or len(equity) != 1
+        or assets[0].number <= 0
+        or equity[0].number >= 0
+        or assets[0].number + equity[0].number != 0
+        or assets[0].has_cost
+        or equity[0].has_cost
+        or assets[0].currency != equity[0].currency
+    ):
+        raise RuleError(
+            "PAD_UNSUPPORTED",
+            "补差交易形状不支持",
+            "只支持首次初始化时一腿正资产、一腿等额 Equity",
+        )
+    asset = assets[0]
+    if (asset.account, asset.currency) in actual:
+        raise RuleError(
+            "PAD_RECONCILIATION_REVIEW",
+            "该资产坐标已有历史，不能再用 pad 初始化",
+            "手工改成有用途的真实交易，或核对期初",
+        )
+    rule = config.accounts.get(asset.account)
+    if rule is not None and rule.kind != "balance":
+        raise RuleError(
+            "PAD_UNSUPPORTED",
+            "pad 只能初始化余额账户",
+            "检查账户的 kind 配置",
+        )
+    fund = (rule.fund if rule is not None else None) or config.income_purpose
+    _add(balances, asset.account, fund, asset.currency, asset.number)
+    actual[(asset.account, asset.currency)] += asset.number
+    return Decimal("0"), Decimal("0")
+
 
 def _apply(
     transaction: Transaction,
@@ -1143,15 +1220,11 @@ def _apply(
                 "`budget-order` 必须写在交易头下面，不能写成分录 metadata",
                 "把这一行移到交易头下面、第一条分录前面",
             )
-    if transaction.flag == "P":
-        raise RuleError(
-            "PAD_UNSUPPORTED",
-            "起算日之后出现补差指令生成的初始化交易",
-            "把起算日移到初始化交易之后，或手工改成有用途的真实交易",
-        )
     if not any(posting.number != 0 for posting in transaction.postings):
         # 账本里的 0 元活动赠送等交易是空操作，不参与预算，也不报错。
         return Decimal("0"), Decimal("0")
+    if transaction.flag == "P":
+        return _apply_pad(transaction, config, balances, actual)
 
     legs = _parse_legs(transaction, config.currency, config)
     roots = {leg.root for leg in legs}
