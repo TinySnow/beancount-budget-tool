@@ -224,6 +224,24 @@ def _render_report(analysis: Analysis) -> str:
     else:
         lines.append("  （无）")
 
+    lines.extend(["", "【证券已实现盈亏】"])
+    if analysis.securities_realized:
+        realized_rows = [
+            (
+                row.account,
+                row.symbol,
+                row.fund,
+                row.currency,
+                _money(row.amount),
+            )
+            for row in analysis.securities_realized
+        ]
+        lines.extend(
+            _table(("账户", "代码", "用途", "币种", "盈亏"), realized_rows)
+        )
+    else:
+        lines.append("  （无）")
+
     lines.extend(["", "【流水账户】"])
     flow_books = {
         (row.account, row.subject, row.currency): row.amount

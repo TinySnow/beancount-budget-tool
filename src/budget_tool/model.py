@@ -146,6 +146,17 @@ class SecurityHoldingRow:
 
 
 @dataclass(frozen=True)
+class SecurityRealizedRow:
+    """证券已实现盈亏，正数是收益，负数是亏损。"""
+
+    account: str
+    symbol: str
+    fund: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
 class TransferMismatch:
     """跨账户资产转移两侧用途分布不一致的记录。"""
 
@@ -266,6 +277,7 @@ class Analysis:
     flow_events: tuple[FlowBookEvent, ...]
     transfer_mismatches: tuple[TransferMismatch, ...]
     securities: tuple[SecurityHoldingRow, ...]
+    securities_realized: tuple[SecurityRealizedRow, ...]
     cap: CapInfo | None
     limits: tuple[LimitRow, ...]
     allocations: tuple[AllocationRow, ...]
