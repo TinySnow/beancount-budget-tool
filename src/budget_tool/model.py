@@ -252,6 +252,7 @@ class Issue:
     evidence: str
     fix: str
     after: str
+    details: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

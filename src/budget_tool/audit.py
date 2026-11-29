@@ -15,6 +15,7 @@ def issue_text(issue: Issue) -> list[str]:
         f"  文件：{_location(issue)}",
         f"  问题：{issue.problem}",
         f"  怎么改：{issue.fix}",
+        *[f"  {line}" for line in issue.details],
     ]
 
 
@@ -27,6 +28,8 @@ def pending_text(analysis: Analysis) -> str:
         lines.append(f"{index}. [{issue.code}] {_location(issue)}")
         lines.append(f"   问题：{issue.problem}")
         lines.append(f"   怎么改：{issue.fix}")
+        for detail in issue.details:
+            lines.append(f"   {detail}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

@@ -50,6 +50,7 @@ def _issue_text(issue) -> str:
         f"怎么改：{issue.fix}",
         f"改完预期：{issue.after}",
     ]
+    lines.extend(issue.details)
     return "\n".join("   " + line for line in lines)
 
 

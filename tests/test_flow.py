@@ -153,7 +153,13 @@ def test_balance_cash_insufficient_is_pending(tmp_path: Path) -> None:
     )
 
     assert analysis.status == "pending"
-    assert analysis.issues[0].code == "VOLUNTARY_NEGATIVE"
+    issue = analysis.issues[0]
+    assert issue.code == "VOLUNTARY_NEGATIVE"
+    text = "\n".join(issue.details)
+    assert "交易前账户余额" in text
+    assert "Assets:Bank" in text
+    assert "投资" in text
+    assert "1000.00" in text
 
 
 def test_flow_account_cannot_be_payable(tmp_path: Path) -> None:

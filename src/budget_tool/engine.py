@@ -40,11 +40,19 @@ from .tags import parse_tag, parse_tracking
 class RuleError(Exception):
     """交易本身不满足当前里程碑的规则。"""
 
-    def __init__(self, code: str, problem: str, fix: str, after: str = "修好后重新运行") -> None:
+    def __init__(
+        self,
+        code: str,
+        problem: str,
+        fix: str,
+        after: str = "修好后重新运行",
+        details: tuple[str, ...] = (),
+    ) -> None:
         self.code = code
         self.problem = problem
         self.fix = fix
         self.after = after
+        self.details = details
         super().__init__(problem)
 
 
@@ -1230,7 +1238,56 @@ def _apply(
     )
 
 
-def _issue(transaction: Transaction, error: RuleError) -> Issue:
+def _money_text(value: Decimal) -> str:
+    return format(value, ".2f")
+
+
+def _balance_details(
+    transaction: Transaction, balances: dict[tuple[str, str, str], Decimal]
+) -> tuple[str, ...]:
+    """失败交易前的账户用途余额，方便判断从哪里调资金。"""
+
+    lines = ["交易前账户余额（不是月末余额）："]
+    seen: set[tuple[str, str]] = set()
+    deltas: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for posting in transaction.postings:
+        if posting.root != "Assets" or posting.number == 0:
+            continue
+        key = (posting.account, posting.currency)
+        deltas[key] += posting.number
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"  {posting.account}  {posting.currency}")
+        lines.append(f"    本交易动账：{_money_text(deltas[key])}")
+        items = sorted(
+            (
+                (subject, amount)
+                for (account, subject, currency), amount in balances.items()
+                if account == posting.account and currency == posting.currency
+            ),
+            key=lambda item: item[0],
+        )
+        if not items:
+            lines.append("    （无余额）")
+        else:
+            for subject, amount in items:
+                available = amount if amount > 0 else Decimal("0")
+                lines.append(
+                    f"    {subject}：{_money_text(amount)}"
+                    f"（可划出 {_money_text(available)}）"
+                )
+    if len(lines) == 1:
+        return ()
+    lines.append("  以上为该交易前的余额；改用途请明确写虚拟调拨，不会自动挪用其他用途。")
+    return tuple(lines)
+
+
+def _issue(
+    transaction: Transaction,
+    error: RuleError,
+    details: tuple[str, ...] = (),
+) -> Issue:
     at = transaction.source
     return Issue(
         code=error.code,
@@ -1239,6 +1296,7 @@ def _issue(transaction: Transaction, error: RuleError) -> Issue:
         evidence=f"{at}（{transaction.payee} {transaction.narration}）",
         fix=error.fix,
         after=error.after,
+        details=error.details or details,
     )
 
 
@@ -1674,8 +1732,22 @@ def compute(
         flow = handle_flow_transaction(transaction, config, balances)
         if flow is not None:
             if flow.issues:
-                issues.extend(flow.issues)
-                break
+                details = _balance_details(transaction, balances)
+                issues.extend(
+                    Issue(
+                        code=issue.code,
+                        at=issue.at,
+                        problem=issue.problem,
+                        evidence=issue.evidence,
+                        fix=issue.fix,
+                        after=issue.after,
+                        details=issue.details or details,
+                    )
+                    for issue in flow.issues
+                )
+                if not collect_all:
+                    break
+                continue
             for delta in flow.balance_deltas:
                 _add(balances, delta.account, delta.subject, delta.currency, delta.amount)
                 actual[(delta.account, delta.currency)] += delta.amount
@@ -1705,7 +1777,9 @@ def compute(
                 realized,
             )
         except RuleError as error:
-            issues.append(_issue(transaction, error))
+            issues.append(
+                _issue(transaction, error, _balance_details(transaction, balances))
+            )
             if not collect_all:
                 break
 
