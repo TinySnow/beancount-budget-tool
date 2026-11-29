@@ -36,6 +36,7 @@ class AccountRule:
     dibs: str | None = None
     debs: str | None = None
     payable: bool = True
+    kind: str = "balance"
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,28 @@ class UnbudgetedRow:
 
 
 @dataclass(frozen=True)
+class FlowBookRow:
+    """流水账户的累计账面。"""
+
+    account: str
+    subject: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class FlowBookEvent:
+    """一笔流水账户的申购或赎回。"""
+
+    date: date
+    account: str
+    subject: str
+    currency: str
+    kind: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
 class FlowEvent:
     """按日期记录的报告事件，用于按周期切片。"""
 
@@ -212,6 +235,8 @@ class Analysis:
     debts: tuple[DebtRow, ...]
     unbudgeted: tuple[UnbudgetedRow, ...]
     events: tuple[FlowEvent, ...]
+    flow_books: tuple[FlowBookRow, ...]
+    flow_events: tuple[FlowBookEvent, ...]
     cap: CapInfo | None
     limits: tuple[LimitRow, ...]
     allocations: tuple[AllocationRow, ...]

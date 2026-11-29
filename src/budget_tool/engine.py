@@ -10,6 +10,7 @@ from pathlib import Path
 from .chronology import order_same_day
 from .config import load_config
 from .errors import InputError
+from .flow import handle_flow_transaction
 from .ledger import Transaction, load_ledger
 from .model import (
     AllocationRow,
@@ -18,6 +19,8 @@ from .model import (
     CapInfo,
     DebtRow,
     ExpenseRow,
+    FlowBookEvent,
+    FlowBookRow,
     FlowEvent,
     Issue,
     LimitRow,
@@ -991,6 +994,7 @@ def _allocation_rows(
     start_balances: dict[tuple[str, str, str], Decimal],
     end_balances: dict[tuple[str, str, str], Decimal],
     config,
+    adjustments: dict[tuple[str, str], Decimal] | None = None,
 ) -> tuple[tuple[AllocationRow, ...], tuple[Issue, ...]]:
     """按自然月给出增值目标的计划、实际、差额和期末余额。"""
 
@@ -1018,6 +1022,8 @@ def _allocation_rows(
         actual = end_totals.get(subject, Decimal("0")) - start_totals.get(
             subject, Decimal("0")
         )
+        if adjustments is not None:
+            actual += adjustments.get((subject, config.currency), Decimal("0"))
         balance = end_totals.get(subject, Decimal("0"))
         if target.kind == "not_assessed":
             rows.append(
@@ -1079,6 +1085,8 @@ def _pending(
         debts=(),
         unbudgeted=(),
         events=(),
+        flow_books=(),
+        flow_events=(),
         cap=None,
         limits=(),
         allocations=(),
@@ -1173,6 +1181,9 @@ def compute(
         snapshots[boundary] = dict(balances)
 
     unbudgeted: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    book: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    allocation_events: list[tuple[date, str, str, Decimal]] = []
+    flow_events: list[FlowBookEvent] = []
     expenses: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     debts: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
@@ -1190,6 +1201,22 @@ def compute(
             snapshots[boundary] = dict(balances)
         if cap is not None and cap_start_debs is None and transaction.date >= cap.start:
             cap_start_debs = _debs_cash(balances, config)
+        flow = handle_flow_transaction(transaction, config, balances)
+        if flow is not None:
+            if flow.issues:
+                issues.extend(flow.issues)
+                break
+            for delta in flow.balance_deltas:
+                _add(balances, delta.account, delta.subject, delta.currency, delta.amount)
+                actual[(delta.account, delta.currency)] += delta.amount
+            for delta in flow.book_deltas:
+                book[(delta.account, delta.subject, delta.currency)] += delta.amount
+            for adjustment in flow.adjustments:
+                allocation_events.append(
+                    (transaction.date, adjustment.subject, adjustment.currency, adjustment.amount)
+                )
+            flow_events.extend(flow.events)
+            continue
         try:
             _apply(
                 transaction,
@@ -1238,6 +1265,10 @@ def compute(
             end_balances = snapshots.get(_next_month_start(window_end))
             if end_balances is None:
                 raise RuntimeError(f"内部错误：缺少 {window_end} 的期末余额快照")
+        adjustments: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+        for day, subject, currency, amount in allocation_events:
+            if window_start <= day <= window_end:
+                adjustments[(subject, currency)] += amount
         rows, allocation_issues = _allocation_rows(
             plan,
             month_start,
@@ -1245,6 +1276,7 @@ def compute(
             start_balances,
             end_balances,
             config,
+            adjustments,
         )
         if allocation_issues:
             return _pending(config, plan, start, period_end, as_of, allocation_issues, mode)
@@ -1299,6 +1331,15 @@ def compute(
         if amount != 0
     )
 
+    flow_book_rows = tuple(
+        FlowBookRow(account=account, subject=subject, currency=currency, amount=amount)
+        for (account, subject, currency), amount in sorted(book.items())
+        if amount != 0
+    )
+    period_flow_events = tuple(
+        event for event in flow_events if start <= event.date <= as_of
+    )
+
     limits: tuple[LimitRow, ...] = ()
     cap_info: CapInfo | None = None
     if cap is not None:
@@ -1331,6 +1372,8 @@ def compute(
         debts=debt_rows,
         unbudgeted=unbudgeted_rows,
         events=tuple(events),
+        flow_books=flow_book_rows,
+        flow_events=period_flow_events,
         cap=cap_info,
         limits=limits,
         allocations=tuple(allocations),

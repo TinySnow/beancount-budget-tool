@@ -193,6 +193,42 @@ def _render_report(analysis: Analysis) -> str:
     ]
     lines.extend(_table(("账户", "用途", "余额"), balance_rows) if balance_rows else ["  （无）"])
 
+    lines.extend(["", "【流水账户】"])
+    flow_books = {
+        (row.account, row.subject, row.currency): row.amount
+        for row in analysis.flow_books
+    }
+    purchases: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    redemptions: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    for event in analysis.flow_events:
+        key = (event.account, event.subject, event.currency)
+        if event.kind == "purchase":
+            purchases[key] += event.amount
+        else:
+            redemptions[key] += event.amount
+    flow_keys = sorted(set(flow_books) | set(purchases) | set(redemptions))
+    if flow_keys:
+        flow_rows = [
+            (
+                account,
+                subject,
+                _money(flow_books.get((account, subject, currency), Decimal("0"))),
+                _money(purchases.get((account, subject, currency), Decimal("0"))),
+                _money(redemptions.get((account, subject, currency), Decimal("0"))),
+            )
+            for account, subject, currency in flow_keys
+        ]
+        lines.extend(
+            _table(("账户", "用途", "累计账面", "本期申购", "本期赎回"), flow_rows)
+        )
+        if any(
+            flow_books.get(key, Decimal("0")) < 0
+            for key in flow_keys
+        ):
+            lines.append("  注：流水账户账面为负表示累计赎回/收益，不是余额账户现金透支。")
+    else:
+        lines.append("  （无）")
+
     lines.extend(["", "【预算外】"])
     unbudgeted_rows = [
         (row.account, _money(row.amount)) for row in analysis.unbudgeted
@@ -242,8 +278,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
-            "注：当前为里程碑 3b-2，已支持月报和发薪周期报告；"
-            "证券、查询导出和终端界面尚未实现。",
+            "注：当前为里程碑 3c-2，已支持余额账户与流水账户；"
+            "流水账户申赎不计入 allocation G，证券、查询导出和终端界面尚未实现。",
         ]
     )
     return "\n".join(lines) + "\n"

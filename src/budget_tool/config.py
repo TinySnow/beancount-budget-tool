@@ -31,7 +31,7 @@ _DEFAULT_KEYS = {
     "expense_category",
     "income_category",
 }
-_ACCOUNT_KEYS = {"fund", "dibs", "debs", "payable"}
+_ACCOUNT_KEYS = {"fund", "dibs", "debs", "payable", "kind"}
 
 
 def _read_yaml(path: Path) -> dict:
@@ -145,14 +145,23 @@ def load_config(path: Path) -> Config:
         fund = _optional_text(raw, "fund", None, path)
         dibs = _optional_text(raw, "dibs", None, path)
         debs = _optional_text(raw, "debs", None, path)
-        payable = raw.get("payable", True)
+        kind = raw.get("kind", "balance")
+        if kind not in {"balance", "flow"}:
+            raise InputError(f"账户 `{account}` 的 kind 只能是 balance 或 flow", str(path))
+        payable = raw.get("payable", kind == "balance")
         if not isinstance(payable, bool):
             raise InputError(f"账户 `{account}` 的 payable 必须是布尔值", str(path))
+        if kind == "flow" and payable:
+            raise InputError(f"流水账户 `{account}` 不能设置 payable: true", str(path))
+        if kind == "flow" and (dibs or debs):
+            raise InputError(f"流水账户 `{account}` 不能配置 dibs/debs", str(path))
         if fund and (dibs or debs):
             raise InputError(
                 f"账户 `{account}` 不要同时配置 fund 和 dibs/debs", str(path)
             )
-        accounts[account] = AccountRule(fund=fund, dibs=dibs, debs=debs, payable=payable)
+        accounts[account] = AccountRule(
+            fund=fund, dibs=dibs, debs=debs, payable=payable, kind=kind
+        )
 
     opening_raw = data.get("opening") or {}
     if not isinstance(opening_raw, dict):
@@ -184,6 +193,11 @@ def load_config(path: Path) -> Config:
                         f"`opening.{account}.{currency}.{subject}` 不是有限金额", str(path)
                     )
                 opening[(account, currency, subject)] = amount
+
+    for account in opening:
+        rule = accounts.get(account)
+        if rule is not None and rule.kind == "flow":
+            raise InputError(f"流水账户 `{account}` 不能填写期初", str(path))
 
     debug = data.get("debug", False)
     if not isinstance(debug, bool):
