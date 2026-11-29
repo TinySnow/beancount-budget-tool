@@ -142,3 +142,93 @@ def test_security_sell_realizes_gain_and_keeps_lot_cost(tmp_path: Path) -> None:
     text = render(analysis)
     assert "【证券已实现盈亏】" in text
     assert "SEC_159915" in text
+
+
+def test_security_split_changes_quantity_and_unit_cost(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Cash CNY
+            2026-01-01 open Assets:Sec SEC_159516
+            2026-01-01 open Equity:Init CNY
+            2026-01-01 open Expenses:Fee CNY
+
+            2026-02-28 * "期初"
+              Assets:Cash 1000 CNY
+              Equity:Init -1000 CNY
+
+            2026-03-10 * "买入"
+              Assets:Sec 200 SEC_159516 {1.771 CNY}
+                fund: "投资"
+              Assets:Cash -354.30 CNY
+                fund: "投资"
+              Expenses:Fee 0.10 CNY
+                budget: "投资费用"
+
+            2026-03-11 * "份额分拆"
+              Assets:Sec -200 SEC_159516 {1.771 CNY}
+                fund: "投资"
+              Assets:Sec 400 SEC_159516 {0.8855 CNY}
+                fund: "投资"
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(CONFIG, encoding="utf-8")
+    (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
+
+    analysis = compute(tmp_path / "config.yml", "2026-03")
+
+    assert analysis.status == "certified"
+    assert [(row.quantity, row.cost, row.cost_unit) for row in analysis.securities] == [
+        (Decimal("400"), Decimal("354.20"), Decimal("0.8855"))
+    ]
+    assert analysis.securities_realized == ()
+
+
+def test_repo_maturity_without_price_uses_income(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Cash CNY
+            2026-01-01 open Assets:Sec SEC_131810
+            2026-01-01 open Equity:Init CNY
+            2026-01-01 open Expenses:Fee CNY
+            2026-01-01 open Income:Interest CNY
+
+            2026-02-28 * "期初"
+              Assets:Cash 20000 CNY
+              Equity:Init -20000 CNY
+
+            2026-03-10 * "逆回购"
+              Assets:Sec 100 SEC_131810 {100 CNY}
+                fund: "投资"
+              Assets:Cash -10000.10 CNY
+                fund: "投资"
+              Expenses:Fee 0.10 CNY
+                budget: "投资费用"
+
+            2026-03-11 * "逆回购到期"
+              Assets:Sec -100 SEC_131810 {100 CNY}
+                fund: "投资"
+              Assets:Cash 10000.44 CNY
+                fund: "投资"
+              Income:Interest -0.44 CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        CONFIG.replace("投资: '1000'", "投资: '20000'"), encoding="utf-8"
+    )
+    (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
+
+    analysis = compute(tmp_path / "config.yml", "2026-03")
+
+    assert analysis.status == "certified"
+    assert analysis.securities == ()
+    assert [(row.symbol, row.amount) for row in analysis.securities_realized] == [
+        ("SEC_131810", Decimal("0.44"))
+    ]

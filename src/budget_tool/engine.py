@@ -729,6 +729,107 @@ def _apply_fx_swap(
 
 
 
+def _security_fund(config, leg: _Leg) -> str:
+    if leg.explicit is not None:
+        if len(leg.explicit) != 1 or leg.explicit[0].name == "-":
+            raise RuleError(
+                "SECURITIES_FUND_UNSUPPORTED",
+                "证券分录当前只支持单一用途",
+                "把证券交易拆成多笔",
+            )
+        return leg.explicit[0].name
+    rule = config.accounts.get(leg.account)
+    fund = rule.fund if rule is not None else None
+    if fund is None:
+        raise RuleError(
+            "SECURITIES_FUND_MISSING",
+            "证券分录没有用途",
+            "给证券账户配默认 fund，或在证券分录下显式写 fund",
+        )
+    return fund
+
+
+def _apply_security_split(
+    security_legs: list[_Leg],
+    transaction: Transaction,
+    config,
+    holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]],
+) -> tuple[Decimal, Decimal]:
+    """基金份额拆分：只改数量和单位成本，现金流为零。"""
+
+    negatives = [leg for leg in security_legs if leg.number < 0]
+    positives = [leg for leg in security_legs if leg.number > 0]
+    if len(negatives) != 1 or len(positives) != 1:
+        raise RuleError(
+            "SECURITIES_SPLIT_UNSUPPORTED",
+            "证券拆分必须一腿减少、一腿增加",
+            "检查拆分交易的两条证券分录",
+        )
+    old, new = negatives[0], positives[0]
+    if old.account != new.account or old.currency != new.currency:
+        raise RuleError(
+            "SECURITIES_SPLIT_UNSUPPORTED",
+            "拆分两侧必须是同一证券账户、同一代码",
+            "检查证券账户和代码",
+        )
+    old_fund = _security_fund(config, old)
+    new_fund = _security_fund(config, new)
+    if old_fund != new_fund:
+        raise RuleError(
+            "SECURITIES_FUND_MISMATCH",
+            "拆分两侧用途不一致",
+            "两边写成同一个 fund",
+        )
+    for leg in (old, new):
+        if leg.cost_number is None or leg.cost_currency is None:
+            raise RuleError(
+                "SECURITIES_COST_MISSING",
+                "拆分分录没有成本",
+                "两侧都写 `{单位成本 CNY}`",
+            )
+    old_signed_cost = old.cost_number * old.number
+    new_signed_cost = new.cost_number * new.number
+    if old_signed_cost + new_signed_cost != 0:
+        raise RuleError(
+            "SECURITIES_SPLIT_COST_MISMATCH",
+            "拆分前后总成本不一致",
+            f"减少成本 {old_signed_cost}，增加成本 {new_signed_cost}",
+        )
+    old_cost = abs(old_signed_cost)
+    new_cost = abs(new_signed_cost)
+    old_key = (
+        old.account,
+        old.currency,
+        old_fund,
+        old.cost_currency,
+        old.cost_date or transaction.date,
+        old.cost_number,
+    )
+    old_quantity, old_total = holdings.get(old_key, (Decimal("0"), Decimal("0")))
+    if old_quantity < abs(old.number):
+        raise RuleError(
+            "SECURITIES_LOT_MISSING",
+            "拆分的旧成本批次不存在或数量不足",
+            "检查旧成本日期和成本价",
+        )
+    remaining = old_quantity - abs(old.number)
+    if remaining == 0:
+        holdings.pop(old_key, None)
+    else:
+        holdings[old_key] = (remaining, old_total - abs(old_cost))
+    new_key = (
+        new.account,
+        new.currency,
+        new_fund,
+        new.cost_currency,
+        new.cost_date or transaction.date,
+        new.cost_number,
+    )
+    q, c = holdings.get(new_key, (Decimal("0"), Decimal("0")))
+    holdings[new_key] = (q + abs(new.number), c + abs(new_cost))
+    return Decimal("0"), Decimal("0")
+
+
 def _apply_securities(
     legs: list[_Leg],
     transaction: Transaction,
@@ -752,6 +853,10 @@ def _apply_securities(
     ]
     fee_legs = [leg for leg in legs if leg.root == "Expenses"]
     income_legs = [leg for leg in legs if leg.root == "Income"]
+    if len(security_legs) == 2 and not cash_legs and not fee_legs and not income_legs:
+        return _apply_security_split(
+            security_legs, transaction, config, holdings
+        )
     if len(security_legs) != 1 or len(cash_legs) != 1 or any(
         leg.root not in {"Assets", "Expenses", "Income"} for leg in legs
     ):
@@ -781,23 +886,7 @@ def _apply_securities(
             "先只处理 CNY 费用",
         )
 
-    security_rule = config.accounts.get(security.account)
-    if security.explicit is not None:
-        if len(security.explicit) != 1 or security.explicit[0].name == "-":
-            raise RuleError(
-                "SECURITIES_FUND_UNSUPPORTED",
-                "证券分录当前只支持单一用途",
-                "把证券交易拆成多笔",
-            )
-        fund = security.explicit[0].name
-    else:
-        fund = security_rule.fund if security_rule is not None else None
-    if fund is None:
-        raise RuleError(
-            "SECURITIES_FUND_MISSING",
-            "证券分录没有用途",
-            "给证券账户配默认 fund，或在证券分录下显式写 fund",
-        )
+    fund = _security_fund(config, security)
 
     fee_total = sum((fee.number for fee in fee_legs), Decimal("0"))
     fee_default = Decimal("0")
@@ -882,16 +971,20 @@ def _apply_securities(
         return Decimal("0"), fee_default
 
     if security.number < 0:
-        if security.price_number is None:
+        quantity = -security.number
+        cost_total = security.cost_number * quantity
+        cash_in = cash.number
+        if security.price_number is not None:
+            proceeds = security.price_number * quantity
+        elif income_legs:
+            # 逆回购到期等：没有单价，按实际到账倒推成交金额。
+            proceeds = cash_in + fee_total
+        else:
             raise RuleError(
                 "SECURITIES_PRICE_MISSING",
                 "证券卖出没有成交价",
                 "在证券分录上写 `@ 价格 CNY`",
             )
-        quantity = -security.number
-        cost_total = security.cost_number * quantity
-        proceeds = security.price_number * quantity
-        cash_in = cash.number
         if cash_in != proceeds - fee_total:
             raise RuleError(
                 "SECURITIES_AMOUNT_MISMATCH",
