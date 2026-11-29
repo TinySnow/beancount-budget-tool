@@ -1356,7 +1356,9 @@ def _money_text(value: Decimal) -> str:
 
 
 def _balance_details(
-    transaction: Transaction, balances: dict[tuple[str, str, str], Decimal]
+    transaction: Transaction,
+    balances: dict[tuple[str, str, str], Decimal],
+    holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]] | None = None,
 ) -> tuple[str, ...]:
     """失败交易前的账户用途余额，方便判断从哪里调资金。"""
 
@@ -1392,6 +1394,44 @@ def _balance_details(
                 )
     if len(lines) == 1:
         return ()
+    subjects = {
+        subject
+        for posting in transaction.postings
+        if posting.root == "Assets" and posting.number != 0
+        for (account, subject, currency) in balances
+        if account == posting.account and currency == posting.currency
+    }
+    holding_lines: list[str] = []
+    holding_total = Decimal("0")
+    show_all_holdings = any(
+        posting.root == "Assets"
+        and posting.number != 0
+        and ":证券:" in posting.account
+        for posting in transaction.postings
+    )
+    for (
+        account,
+        symbol,
+        fund,
+        currency,
+        cost_date,
+        cost_number,
+    ), (quantity, cost) in sorted((holdings or {}).items()):
+        if quantity == 0:
+            continue
+        if not show_all_holdings and fund not in subjects:
+            continue
+        holding_lines.append(
+            f"  {account} {symbol} {fund} "
+            f"{cost_date:%Y-%m-%d} 成本 {_money_text(cost_number)} × "
+            f"{_money_text(quantity)} 合计 {_money_text(cost)} {currency}"
+        )
+        holding_total += cost
+    if holding_lines:
+        lines.append("交易前证券持仓（按成本）：")
+        lines.extend(holding_lines)
+        lines.append(f"  证券持仓成本合计：{_money_text(holding_total)}")
+        lines.append("  证券要先卖出变成现金，才能用于银行转账；不会自动卖出。")
     lines.append("  以上为该交易前的余额；改用途请明确写虚拟调拨，不会自动挪用其他用途。")
     return tuple(lines)
 
@@ -1845,7 +1885,7 @@ def compute(
         flow = handle_flow_transaction(transaction, config, balances)
         if flow is not None:
             if flow.issues:
-                details = _balance_details(transaction, balances)
+                details = _balance_details(transaction, balances, holdings)
                 issues.extend(
                     Issue(
                         code=issue.code,
@@ -1891,7 +1931,11 @@ def compute(
             )
         except RuleError as error:
             issues.append(
-                _issue(transaction, error, _balance_details(transaction, balances))
+                _issue(
+                    transaction,
+                    error,
+                    _balance_details(transaction, balances, holdings),
+                )
             )
             if not collect_all:
                 break
