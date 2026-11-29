@@ -5,6 +5,7 @@
 """
 
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import yaml
@@ -153,9 +154,36 @@ def load_config(path: Path) -> Config:
             )
         accounts[account] = AccountRule(fund=fund, dibs=dibs, debs=debs, payable=payable)
 
-    opening = data.get("opening")
-    if opening:
-        raise InputError("里程碑 1 暂不支持期初拆分", str(path))
+    opening_raw = data.get("opening") or {}
+    if not isinstance(opening_raw, dict):
+        raise InputError("`opening` 必须是映射", str(path))
+    opening: dict[tuple[str, str, str], Decimal] = {}
+    for account, currencies in opening_raw.items():
+        if not isinstance(account, str) or not account.startswith("Assets:"):
+            raise InputError("`opening` 的账户必须是 Assets: 开头", str(path))
+        if not isinstance(currencies, dict):
+            raise InputError(f"`opening.{account}` 必须是币种映射", str(path))
+        for currency, subjects in currencies.items():
+            if not isinstance(currency, str) or not currency.strip():
+                raise InputError(f"`opening.{account}` 的币种必须是非空字符串", str(path))
+            if not isinstance(subjects, dict):
+                raise InputError(f"`opening.{account}.{currency}` 必须是用途映射", str(path))
+            for subject, value in subjects.items():
+                if not isinstance(subject, str) or not subject.strip():
+                    raise InputError(f"`opening.{account}.{currency}` 的用途名不能为空", str(path))
+                if isinstance(value, bool):
+                    raise InputError(f"`opening.{account}.{currency}.{subject}` 不是金额", str(path))
+                try:
+                    amount = Decimal(str(value))
+                except (InvalidOperation, ValueError) as exc:
+                    raise InputError(
+                        f"`opening.{account}.{currency}.{subject}` 不是有效金额", str(path)
+                    ) from exc
+                if not amount.is_finite():
+                    raise InputError(
+                        f"`opening.{account}.{currency}.{subject}` 不是有限金额", str(path)
+                    )
+                opening[(account, currency, subject)] = amount
 
     debug = data.get("debug", False)
     if not isinstance(debug, bool):
@@ -173,5 +201,6 @@ def load_config(path: Path) -> Config:
         cycle_mode=str(cycle_mode),
         currency=currency,
         accounts=accounts,
+        opening=opening,
         debug=debug,
     )

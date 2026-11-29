@@ -17,7 +17,15 @@ class Source:
     line: int
 
     def __str__(self) -> str:
-        return f"{self.file}:{self.line}"
+        return f"{self.file}:{self.line}" if self.line > 0 else self.file
+
+
+@dataclass(frozen=True)
+class Slice:
+    """标签里的一项：名称 + 正数金额；方向由分录金额的符号决定。"""
+
+    name: str
+    amount: Decimal
 
 
 @dataclass(frozen=True)
@@ -45,6 +53,7 @@ class Config:
     cycle_mode: str
     currency: str
     accounts: dict[str, AccountRule]
+    opening: dict[tuple[str, str, str], Decimal]
     debug: bool = False
 
 
@@ -62,6 +71,24 @@ class BalanceRow:
 
     account: str
     subject: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class ExpenseRow:
+    """某个消费类别在报告期内的净额。"""
+
+    subject: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class TrackingRow:
+    """某个追踪专题在报告期内的净额。"""
+
+    name: str
     currency: str
     amount: Decimal
 
@@ -92,5 +119,8 @@ class Analysis:
     period_end: date
     as_of: date
     balances: tuple[BalanceRow, ...]
+    expenses: tuple[ExpenseRow, ...]
+    tracking: tuple[TrackingRow, ...]
     income_default: Decimal
+    expense_default: Decimal
     issues: tuple[Issue, ...]

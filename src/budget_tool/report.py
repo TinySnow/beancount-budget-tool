@@ -27,6 +27,19 @@ def _money(value: Decimal) -> str:
     return f"{whole}.{fraction}"
 
 
+def _table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> list[str]:
+    all_rows = [headers, *rows]
+    widths = [max(_width(row[index]) for row in all_rows) for index in range(len(headers))]
+    lines = []
+    for index, row in enumerate(all_rows):
+        cells = []
+        for column, cell in enumerate(row):
+            right = column == len(headers) - 1 and index > 0
+            cells.append(_pad(cell, widths[column], right=right))
+        lines.append("  " + "  ".join(cells))
+    return lines
+
+
 def _issue_text(issue) -> str:
     location = str(issue.at) if issue.at is not None else "未知位置"
     lines = [
@@ -63,21 +76,22 @@ def _render_report(analysis: Analysis) -> str:
         "",
         "【用途余额】",
     ]
-
-    rows = [
-        ("账户", "用途", "余额"),
-        *[(row.account, row.subject, _money(row.amount)) for row in analysis.balances],
+    balance_rows = [
+        (row.account, row.subject, _money(row.amount)) for row in analysis.balances
     ]
-    widths = [max(_width(row[index]) for row in rows) for index in range(3)]
-    for index, row in enumerate(rows):
-        lines.append(
-            "  "
-            + _pad(row[0], widths[0])
-            + "  "
-            + _pad(row[1], widths[1])
-            + "  "
-            + _pad(row[2], widths[2], right=True)
-        )
+    lines.extend(_table(("账户", "用途", "余额"), balance_rows) if balance_rows else ["  （无）"])
+
+    lines.extend(["", "【本期消费】"])
+    expense_rows = [
+        (row.subject, _money(row.amount)) for row in analysis.expenses
+    ]
+    lines.extend(_table(("类别", "金额"), expense_rows) if expense_rows else ["  （无）"])
+
+    lines.extend(["", "【追踪专题】"])
+    tracking_rows = [
+        (row.name, _money(row.amount)) for row in analysis.tracking
+    ]
+    lines.extend(_table(("专题", "净额"), tracking_rows) if tracking_rows else ["  （无）"])
 
     lines.extend(
         [
@@ -88,6 +102,7 @@ def _render_report(analysis: Analysis) -> str:
             f"  默认消费类别：{config.expense_category}",
             f"  默认收入类别：{config.income_category}",
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
+            f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
         ]
     )
     return "\n".join(lines) + "\n"

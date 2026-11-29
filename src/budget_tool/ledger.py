@@ -1,5 +1,6 @@
-"""用官方 Beancount 解析账本，并转换成里程碑 1 需要的只读结构。"""
+"""用官方 Beancount 解析账本，并转换成里程碑 2 需要的只读结构。"""
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -20,6 +21,7 @@ class Posting:
     root: str
     number: Decimal
     currency: str
+    has_cost: bool
     source: Source
     meta: dict
 
@@ -46,9 +48,18 @@ def _source(meta: dict | None) -> Source:
 
 
 def load_ledger(
-    path: Path, cutover: date, as_of: date
-) -> tuple[tuple[Transaction, ...], tuple[Issue, ...]]:
-    """解析账本，返回起算日到截止日之间的交易，以及账本级待审。"""
+    path: Path, cutover: date, as_of: date, currency: str
+) -> tuple[
+    tuple[Transaction, ...],
+    dict[tuple[str, str], Decimal],
+    tuple[Issue, ...],
+]:
+    """解析账本，返回：
+
+    - 起算日到截止日之间的交易；
+    - 起算日之前的资产实际余额，用于和 `opening` 对账；
+    - 账本级待审。
+    """
 
     path = Path(path)
     if not path.is_file():
@@ -68,16 +79,29 @@ def load_ledger(
                     after="账本通过后再运行预算工具",
                 )
             )
-        return (), tuple(issues)
+        return (), {}, tuple(issues)
 
+    opening_actual: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    opening_costed: set[str] = set()
+    opening_foreign: set[str] = set()
+    opening_liability: set[str] = set()
     transactions: list[Transaction] = []
-    pre_cutover = []
+
     for entry in entries:
         if not isinstance(entry, data.Transaction):
             continue
         if entry.date < cutover:
-            if any(posting.units.number != 0 for posting in entry.postings):
-                pre_cutover.append(entry)
+            for posting in entry.postings:
+                if posting.account.startswith("Assets:"):
+                    if posting.cost is not None:
+                        opening_costed.add(posting.account)
+                        continue
+                    weight = convert.get_weight(posting)
+                    if weight.currency != currency:
+                        opening_foreign.add(f"{posting.account} {weight.currency}")
+                    opening_actual[(posting.account, weight.currency)] += weight.number
+                elif posting.account.startswith("Liabilities:") and posting.units.number != 0:
+                    opening_liability.add(posting.account)
             continue
         if entry.date > as_of:
             continue
@@ -91,6 +115,7 @@ def load_ledger(
                     root=posting.account.split(":")[0],
                     number=weight.number,
                     currency=weight.currency,
+                    has_cost=posting.cost is not None,
                     source=_source(posting.meta),
                     meta=dict(posting.meta or {}),
                 )
@@ -108,17 +133,38 @@ def load_ledger(
         )
 
     issues = []
-    if pre_cutover:
-        first = pre_cutover[0]
+    if opening_costed:
         issues.append(
             Issue(
-                code="PRE_CUTOVER_BALANCE",
-                at=_source(first.meta),
-                problem="里程碑 1 暂不支持非零期初",
-                evidence=f"起算日之前有 {len(pre_cutover)} 笔非零交易",
-                fix="下一步实现期初拆分；先把起算日调整到期初之后的月初",
-                after="期初拆分实现后可继续计算",
+                code="OPENING_COST_UNSUPPORTED",
+                at=Source(str(Path(path)), 0),
+                problem="里程碑 2 暂不支持带成本批次的期初持仓",
+                evidence=f"起算日前有 {len(opening_costed)} 个带成本的资产账户",
+                fix="把起算日移到这些持仓之后，或等证券期初实现后再跑",
+                after="证券期初实现后可继续计算",
+            )
+        )
+    if opening_foreign:
+        issues.append(
+            Issue(
+                code="OPENING_CURRENCY_UNSUPPORTED",
+                at=Source(str(Path(path)), 0),
+                problem="里程碑 2 暂不支持非报告币种的期初余额",
+                evidence="、".join(sorted(opening_foreign)[:5]),
+                fix="先把这些账户的期初余额清零，或等外币支持",
+                after="外币支持后可继续计算",
+            )
+        )
+    if opening_liability:
+        issues.append(
+            Issue(
+                code="OPENING_LIABILITY_UNSUPPORTED",
+                at=Source(str(Path(path)), 0),
+                problem="里程碑 2 暂不支持起算日之前的负债余额",
+                evidence="、".join(sorted(opening_liability)[:5]),
+                fix="把起算日移到负债清零之后，或等负债期初实现",
+                after="负债期初实现后可继续计算",
             )
         )
 
-    return tuple(transactions), tuple(issues)
+    return tuple(transactions), dict(opening_actual), tuple(issues)

@@ -1,11 +1,4 @@
-"""里程碑 1 的计算入口：把三份输入变成用途余额。
-
-这一版只支持例 1 的交易形态：
-- 一笔 Assets + Income；
-- 一笔 Assets 之间的虚拟划拨。
-
-其他形态明确待审，不猜。
-"""
+"""里程碑 2 的计算入口：期初、工资、消费、退款、资产互转。"""
 
 from calendar import monthrange
 from collections import defaultdict
@@ -17,13 +10,21 @@ from pathlib import Path
 from .config import load_config
 from .errors import InputError
 from .ledger import Transaction, load_ledger
-from .model import Analysis, BalanceRow, Issue
+from .model import (
+    Analysis,
+    BalanceRow,
+    ExpenseRow,
+    Issue,
+    Slice,
+    Source,
+    TrackingRow,
+)
 from .plan import load_plan
-from .tags import parse_subject
+from .tags import parse_tag, parse_tracking
 
 
 class RuleError(Exception):
-    """交易本身不满足里程碑 1 的规则。"""
+    """交易本身不满足当前里程碑的规则。"""
 
     def __init__(self, code: str, problem: str, fix: str, after: str = "修好后重新运行") -> None:
         self.code = code
@@ -40,14 +41,12 @@ class _Leg:
     number: Decimal
     currency: str
     meta: dict
-    explicit: str | None
+    explicit: tuple[Slice, ...] | None
+    tracking: tuple[str, ...]
 
 
 def month_bounds(month: str) -> tuple[date, date, date]:
-    """返回自然月起止和统计截止日。
-
-    历史月份截止到月末；当前月份截止到今天；未来月份直接报错。
-    """
+    """返回自然月起止和统计截止日。"""
 
     try:
         year_text, month_text = month.split("-", 1)
@@ -72,18 +71,28 @@ def _add(
     currency: str,
     amount: Decimal,
 ) -> None:
-    key = (account, subject, currency)
-    balances[key] += amount
+    balances[(account, subject, currency)] += amount
 
 
-def _rule_subject(config, account: str, fallback: str) -> str:
+def _signed(slices: tuple[Slice, ...], number: Decimal) -> tuple[Decimal, ...]:
+    sign = Decimal("1") if number >= 0 else Decimal("-1")
+    return tuple(item.amount * sign for item in slices)
+
+
+def _full(subject: str, total: Decimal) -> tuple[Slice, ...]:
+    return (Slice(subject, abs(total)),)
+
+
+def _account_default(config, account: str, kind: str) -> str:
     rule = config.accounts.get(account)
     if rule is not None:
         if rule.fund:
             return rule.fund
-        if rule.dibs:
+        if kind == "income" and rule.dibs:
             return rule.dibs
-    return fallback
+        if kind == "expense" and rule.debs:
+            return rule.debs
+    return config.income_purpose if kind == "income" else config.expense_purpose
 
 
 def _parse_legs(transaction: Transaction, currency: str) -> list[_Leg]:
@@ -91,16 +100,22 @@ def _parse_legs(transaction: Transaction, currency: str) -> list[_Leg]:
     for posting in transaction.postings:
         if posting.number == 0:
             continue
+        if posting.has_cost:
+            raise RuleError(
+                "SECURITIES_UNSUPPORTED",
+                "里程碑 2 暂不支持带成本或价格的证券分录",
+                "先选一个没有证券交易的月份，等里程碑 4 支持证券",
+            )
         if posting.currency != currency:
             raise RuleError(
                 "FOREIGN_UNSUPPORTED",
-                "里程碑 1 暂不支持非报告币种",
+                "里程碑 2 暂不支持非报告币种",
                 f"这笔分录是 {posting.currency}，先改成 {currency} 或等外币支持",
             )
         if posting.root == "Equity":
             raise RuleError(
                 "EQUITY_UNSUPPORTED",
-                "里程碑 1 不解释 Equity 分录",
+                "里程碑 2 不解释 Equity 分录",
                 "把起算日移到初始化交易之后，或等下个里程碑支持",
             )
         if posting.root == "Assets":
@@ -127,16 +142,36 @@ def _parse_legs(transaction: Transaction, currency: str) -> list[_Leg]:
                 f"不支持的会计科目根：{posting.root}",
                 "检查账户名是否写错",
             )
-        if "tracking" in posting.meta:
+
+        tracking_raw = posting.meta.get("tracking")
+        if tracking_raw is not None and posting.root != "Expenses":
             raise RuleError(
-                "TRACKING_UNSUPPORTED",
-                "里程碑 1 暂不支持 tracking",
-                "先去掉 tracking，等专题统计实现后再加",
+                "TRACKING_AXIS",
+                "tracking 只能写在 Expenses 分录下",
+                "把 tracking 移到对应的消费分录下",
             )
         try:
-            explicit = parse_subject(raw, field) if raw is not None else None
+            tracking = parse_tracking(tracking_raw) if tracking_raw is not None else ()
         except ValueError as exc:
-            raise RuleError("TAG_INVALID", str(exc), "改成单一名目，例如 fund: \"自由资金\"") from exc
+            raise RuleError(
+                "TRACKING_INVALID", str(exc), "改成 `tracking: \"专题一，专题二\"`"
+            ) from exc
+
+        try:
+            explicit = parse_tag(raw, field, abs(posting.number)) if raw is not None else None
+        except ValueError as exc:
+            raise RuleError(
+                "TAG_INVALID",
+                str(exc),
+                f"改成 `{field}: \"名称 金额，名称 金额\"`，或单一名目 `{field}: \"名称\"`",
+            ) from exc
+        if explicit is not None and any(item.name == "-" for item in explicit):
+            raise RuleError(
+                "BOUNDARY_UNSUPPORTED",
+                "里程碑 2 暂不支持 `-` 预算外分录",
+                "先去掉 `-`，等预算外支持后再加",
+            )
+
         legs.append(
             _Leg(
                 account=posting.account,
@@ -145,11 +180,23 @@ def _parse_legs(transaction: Transaction, currency: str) -> list[_Leg]:
                 currency=posting.currency,
                 meta=posting.meta,
                 explicit=explicit,
+                tracking=tracking,
             )
         )
     if not legs:
         raise RuleError("NO_AMOUNT", "这笔交易没有非零分录", "检查分录金额")
     return legs
+
+
+def _apply_asset(
+    leg: _Leg,
+    slices: tuple[Slice, ...],
+    balances: dict[tuple[str, str, str], Decimal],
+    actual: dict[tuple[str, str], Decimal],
+) -> None:
+    for name, amount in zip((item.name for item in slices), _signed(slices, leg.number)):
+        _add(balances, leg.account, name, leg.currency, amount)
+    actual[(leg.account, leg.currency)] += leg.number
 
 
 def _apply_income(
@@ -163,31 +210,84 @@ def _apply_income(
     if len(assets) != 1 or len(incomes) != 1:
         raise RuleError(
             "INCOME_SHAPE_UNSUPPORTED",
-            "里程碑 1 只支持一资产一收入的交易",
+            "里程碑 2 只支持一资产一收入的交易",
             "把工资交易拆成一笔资产入账和一笔虚拟划拨",
         )
     asset, income = assets[0], incomes[0]
-    if asset.explicit == "-" or income.explicit == "-":
-        raise RuleError(
-            "BOUNDARY_UNSUPPORTED",
-            "里程碑 1 暂不支持 `-` 预算外分录",
-            "先去掉 `-`，或等下个里程碑支持",
-        )
     if asset.number + income.number != 0:
+        raise RuleError("NOT_BALANCED", "资产腿和收入腿金额不相等", "检查金额，保持复式记账平衡")
+
+    asset_slices = asset.explicit or _full(
+        _account_default(config, asset.account, "income"), asset.number
+    )
+    income_slices = income.explicit or _full(config.income_category, income.number)
+    _apply_asset(asset, asset_slices, balances, actual)
+    return -sum(_signed(income_slices, income.number)) if income.explicit is None else Decimal("0")
+
+
+def _apply_expense(
+    legs: list[_Leg],
+    config,
+    balances: dict[tuple[str, str, str], Decimal],
+    actual: dict[tuple[str, str], Decimal],
+    expenses: dict[tuple[str, str], Decimal],
+    tracking: dict[tuple[str, str], Decimal],
+) -> Decimal:
+    assets = [leg for leg in legs if leg.root == "Assets"]
+    outgoing = [leg for leg in legs if leg.root == "Expenses"]
+    if len(assets) != 1 or len(outgoing) != 1:
         raise RuleError(
-            "NOT_BALANCED",
-            "资产腿和收入腿金额不相等",
-            "检查金额，保持复式记账平衡",
+            "EXPENSE_SHAPE_UNSUPPORTED",
+            "里程碑 2 只支持一资产一消费的交易",
+            "把一笔交易拆成一笔资产支付和一笔消费",
         )
+    asset, expense = assets[0], outgoing[0]
+    if asset.number + expense.number != 0:
+        raise RuleError("NOT_BALANCED", "资产腿和消费腿金额不相等", "检查金额，保持复式记账平衡")
 
-    subject = asset.explicit or _rule_subject(config, asset.account, config.income_purpose)
-    _add(balances, asset.account, subject, asset.currency, asset.number)
-    actual[(asset.account, asset.currency)] += asset.number
+    asset_slices = asset.explicit or _full(
+        _account_default(config, asset.account, "expense"), asset.number
+    )
+    expense_slices = expense.explicit or _full(config.expense_category, expense.number)
+    _apply_asset(asset, asset_slices, balances, actual)
 
-    default_income = Decimal("0")
-    if income.explicit is None:
-        default_income = -income.number
-    return default_income
+    for item in expense_slices:
+        expenses[(item.name, expense.currency)] += (
+            item.amount if expense.number >= 0 else -item.amount
+        )
+    for name in expense.tracking:
+        tracking[(name, expense.currency)] += expense.number
+
+    return (
+        sum(_signed(expense_slices, expense.number))
+        if expense.explicit is None
+        else Decimal("0")
+    )
+
+
+def _nonzero_subjects(
+    balances: dict[tuple[str, str, str], Decimal], account: str, currency: str
+) -> list[str]:
+    return [
+        subject
+        for (item_account, subject, item_currency), amount in balances.items()
+        if item_account == account and item_currency == currency and amount != 0
+    ]
+
+
+def _infer_full(account: str, currency: str, total: Decimal, balances) -> tuple[Slice, ...]:
+    subjects = _nonzero_subjects(balances, account, currency)
+    if len(subjects) != 1:
+        raise RuleError(
+            "TRANSFER_INHERIT_AMBIGUOUS",
+            "转出分录没有写 fund，转出账户又不是单一用途",
+            f"在 {account} 的转出分录下补 fund，或先把这个账户的其他用途转走",
+        )
+    return (Slice(subjects[0], abs(total)),)
+
+
+def _vector(slices: tuple[Slice, ...]) -> tuple[tuple[str, Decimal], ...]:
+    return tuple(sorted((item.name, item.amount) for item in slices))
 
 
 def _apply_transfer(
@@ -195,57 +295,79 @@ def _apply_transfer(
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
 ) -> None:
-    if any(leg.explicit == "-" for leg in legs):
-        raise RuleError(
-            "BOUNDARY_UNSUPPORTED",
-            "里程碑 1 暂不支持 `-` 预算外分录",
-            "先去掉 `-`，或等下个里程碑支持",
-        )
-    total = sum((leg.number for leg in legs), Decimal("0"))
-    if total != 0:
+    if sum((leg.number for leg in legs), Decimal("0")) != 0:
         raise RuleError(
             "TRANSFER_NOT_ZERO",
             "资产间转移的金额合计不为零",
             "检查两侧金额，资产搬到资产不应凭空增减",
         )
+    accounts = {leg.account for leg in legs}
+
+    if len(accounts) == 1:
+        # 同一实际账户下的虚拟调拨：允许两侧用途向量不同。
+        deltas: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+        for leg in legs:
+            slices = leg.explicit or _infer_full(
+                leg.account, leg.currency, leg.number, balances
+            )
+            for item, amount in zip(slices, _signed(slices, leg.number)):
+                deltas[(leg.account, item.name, leg.currency)] += amount
+        for key, delta in deltas.items():
+            if balances.get(key, Decimal("0")) + delta < 0:
+                raise RuleError(
+                    "VOLUNTARY_NEGATIVE",
+                    f"自愿调减后 `{key[1]}` 余额会变成负数",
+                    f"少调一点 `{key[1]}`，或先补足这个用途",
+                )
+        for key, delta in deltas.items():
+            balances[key] += delta
+        for leg in legs:
+            actual[(leg.account, leg.currency)] += leg.number
+        return
 
     negatives = [leg for leg in legs if leg.number < 0]
-    if len(negatives) != 1:
+    positives = [leg for leg in legs if leg.number > 0]
+    if len(negatives) != 1 or len(positives) != 1:
         raise RuleError(
             "TRANSFER_SHAPE_UNSUPPORTED",
-            "里程碑 1 只支持一笔转出、一笔或几笔转入",
+            "里程碑 2 只支持一笔转出、一笔转入的跨账户转移",
             "把复杂的资产间转移拆成多笔交易",
         )
-    donor = negatives[0]
+    donor, recipient = negatives[0], positives[0]
+    if donor.number + recipient.number != 0:
+        raise RuleError("TRANSFER_NOT_ZERO", "转出和转入金额不相等", "检查两侧金额")
 
-    if donor.explicit is not None:
-        base_subject = donor.explicit
-    else:
-        candidates = [
-            subject
-            for (account, subject, currency), amount in balances.items()
-            if account == donor.account and currency == donor.currency and amount != 0
-        ]
-        if len(candidates) != 1:
-            raise RuleError(
-                "TRANSFER_INHERIT_AMBIGUOUS",
-                "转出分录没有写 fund，转出账户又不是单一用途",
-                f"在 {donor.account} 的转出分录下补 fund，或先把这个账户的其他用途转走",
-            )
-        base_subject = candidates[0]
-
-    donor_after = balances.get((donor.account, base_subject, donor.currency), Decimal("0")) + donor.number
-    if donor_after < 0:
+    donor_slices = donor.explicit or _infer_full(
+        donor.account, donor.currency, donor.number, balances
+    )
+    recipient_slices = recipient.explicit
+    if recipient_slices is None:
+        recipient_slices = tuple(item for item in donor_slices)
+    elif (
+        donor.explicit is not None
+        and (len(donor_slices) > 1 or len(recipient_slices) > 1)
+        and _vector(donor_slices) != _vector(recipient_slices)
+    ):
         raise RuleError(
-            "VOLUNTARY_NEGATIVE",
-            f"自愿调减后 `{base_subject}` 余额会变成 {donor_after}",
-            f"从 `{base_subject}` 少转一点，或先补足这个用途",
+            "TRANSFER_VECTOR_MISMATCH",
+            "跨账户转移两侧的用途分布不一致",
+            "把两侧改成完全相同的用途和金额；如果只是想改用途，用同一账户的虚拟调拨",
         )
 
-    for leg in legs:
-        subject = leg.explicit or base_subject
-        _add(balances, leg.account, subject, leg.currency, leg.number)
-        actual[(leg.account, leg.currency)] += leg.number
+    for item in donor_slices:
+        current = balances.get((donor.account, item.name, donor.currency), Decimal("0"))
+        if current - item.amount < 0:
+            raise RuleError(
+                "VOLUNTARY_NEGATIVE",
+                f"自愿调减后 `{item.name}` 余额会变成负数",
+                f"从 `{item.name}` 少转一点，或先补足这个用途",
+            )
+    for item in donor_slices:
+        _add(balances, donor.account, item.name, donor.currency, -item.amount)
+    for item in recipient_slices:
+        _add(balances, recipient.account, item.name, recipient.currency, item.amount)
+    actual[(donor.account, donor.currency)] += donor.number
+    actual[(recipient.account, recipient.currency)] += recipient.number
 
 
 def _apply(
@@ -253,7 +375,9 @@ def _apply(
     config,
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
-) -> Decimal:
+    expenses: dict[tuple[str, str], Decimal],
+    tracking: dict[tuple[str, str], Decimal],
+) -> tuple[Decimal, Decimal]:
     for key in ("fund", "budget", "tracking"):
         if key in transaction.meta:
             raise RuleError(
@@ -271,14 +395,19 @@ def _apply(
     legs = _parse_legs(transaction, config.currency)
     roots = {leg.root for leg in legs}
     if roots == {"Assets", "Income"}:
-        return _apply_income(legs, config, balances, actual)
+        return _apply_income(legs, config, balances, actual), Decimal("0")
+    if roots == {"Assets", "Expenses"}:
+        expense_default = _apply_expense(
+            legs, config, balances, actual, expenses, tracking
+        )
+        return Decimal("0"), expense_default
     if roots == {"Assets"}:
         _apply_transfer(legs, balances, actual)
-        return Decimal("0")
+        return Decimal("0"), Decimal("0")
     raise RuleError(
         "SHAPE_UNSUPPORTED",
-        f"里程碑 1 暂不支持这种交易形态：{' + '.join(sorted(roots))}",
-        "先只处理工资和资产间划拨；其他形态留给下个里程碑",
+        f"里程碑 2 暂不支持这种交易形态：{' + '.join(sorted(roots))}",
+        "先处理工资、消费和资产间划拨；负债、证券留给后面里程碑",
     )
 
 
@@ -292,6 +421,57 @@ def _issue(transaction: Transaction, error: RuleError) -> Issue:
         fix=error.fix,
         after=error.after,
     )
+
+
+def _opening_issues(
+    config, opening_actual: dict[tuple[str, str], Decimal]
+) -> tuple[Issue, ...]:
+    issues: list[Issue] = []
+    at = Source(str(config.path), 0)
+    actual = {key: value for key, value in opening_actual.items() if value != 0}
+
+    for (account, currency), actual_amount in actual.items():
+        declared = sum(
+            amount
+            for (item_account, item_currency, _subject), amount in config.opening.items()
+            if item_account == account and item_currency == currency
+        )
+        if declared == 0:
+            issues.append(
+                Issue(
+                    code="OPENING_MISSING",
+                    at=at,
+                    problem="这个账户有期初余额，但没有在 opening 里拆分用途",
+                    evidence=f"{account} {currency} 起算日余额 {actual_amount}",
+                    fix=f"在 config.yml 的 opening 下补 `{account}` 的 `{currency}` 用途拆分，合计等于 {actual_amount}",
+                    after="补齐后这条会消失",
+                )
+            )
+        elif declared != actual_amount:
+            issues.append(
+                Issue(
+                    code="OPENING_MISMATCH",
+                    at=at,
+                    problem="opening 的用途合计和账户真实余额不一致",
+                    evidence=f"{account} {currency} 真实余额 {actual_amount}，opening 合计 {declared}，差 {declared - actual_amount}",
+                    fix=f"调整 `{account}` 的 `{currency}` 用途金额，使合计等于 {actual_amount}",
+                    after="补齐后这条会消失",
+                )
+            )
+
+    for (account, currency, subject), amount in config.opening.items():
+        if (account, currency) not in actual and amount != 0:
+            issues.append(
+                Issue(
+                    code="OPENING_EXTRA",
+                    at=at,
+                    problem="opening 里的账户或币种在起算日没有对应余额",
+                    evidence=f"{account} {currency} {subject} 写了 {amount}",
+                    fix=f"删掉 `{account}` 的 `{currency}` 这一项，或核对账户名/币种",
+                    after="删除后这条会消失",
+                )
+            )
+    return tuple(issues)
 
 
 def _pending(
@@ -310,30 +490,52 @@ def _pending(
         period_end=end,
         as_of=as_of,
         balances=(),
+        expenses=(),
+        tracking=(),
         income_default=Decimal("0"),
+        expense_default=Decimal("0"),
         issues=issues,
     )
 
 
 def compute(config_path: Path, month: str) -> Analysis:
-    """读入三份输入，算出一个月的用途余额。"""
+    """读入三份输入，算出一个月的用途余额和消费。"""
 
     config = load_config(Path(config_path))
     plan = load_plan(config.budgets)
     start, end, as_of = month_bounds(month)
 
-    transactions, ledger_issues = load_ledger(config.ledger, config.cutover, as_of)
+    transactions, opening_actual, ledger_issues = load_ledger(
+        config.ledger, config.cutover, as_of, config.currency
+    )
     if ledger_issues:
         return _pending(config, plan, start, end, as_of, ledger_issues)
 
+    opening_issues = _opening_issues(config, opening_actual)
+    if opening_issues:
+        return _pending(config, plan, start, end, as_of, opening_issues)
+
     balances: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    for (account, currency, subject), amount in config.opening.items():
+        _add(balances, account, subject, currency, amount)
+
     actual: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for (account, currency), amount in opening_actual.items():
+        actual[(account, currency)] += amount
+
+    expenses: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     income_default = Decimal("0")
+    expense_default = Decimal("0")
     issues: list[Issue] = []
 
     for transaction in transactions:
         try:
-            income_default += _apply(transaction, config, balances, actual)
+            income_delta, expense_delta = _apply(
+                transaction, config, balances, actual, expenses, tracking
+            )
+            income_default += income_delta
+            expense_default += expense_delta
         except RuleError as error:
             issues.append(_issue(transaction, error))
             break
@@ -357,6 +559,16 @@ def compute(config_path: Path, month: str) -> Analysis:
         for (account, subject, currency), amount in sorted(balances.items())
         if amount != 0
     )
+    expense_rows = tuple(
+        ExpenseRow(subject=subject, currency=currency, amount=amount)
+        for (subject, currency), amount in sorted(expenses.items())
+        if amount != 0
+    )
+    tracking_rows = tuple(
+        TrackingRow(name=name, currency=currency, amount=amount)
+        for (name, currency), amount in sorted(tracking.items())
+        if amount != 0
+    )
     return Analysis(
         status="certified",
         config=config,
@@ -365,6 +577,9 @@ def compute(config_path: Path, month: str) -> Analysis:
         period_end=end,
         as_of=as_of,
         balances=rows,
+        expenses=expense_rows,
+        tracking=tracking_rows,
         income_default=income_default,
+        expense_default=expense_default,
         issues=(),
     )
