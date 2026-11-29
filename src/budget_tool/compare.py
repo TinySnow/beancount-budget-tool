@@ -53,12 +53,21 @@ def compare_reports(new: dict, v6: dict) -> list[dict]:
 
     # 1. H 用途余额
     v6_h: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    v6_securities: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
     for purpose in (report.get("purpose_balances") or {}).get("purposes", []):
         name = purpose.get("name", "")
         for balance in purpose.get("h_native_balances", []):
+            commodity = balance.get("commodity", "")
             value = _dec(balance.get("units"))
-            if value is not None:
-                v6_h[(name, balance.get("commodity", ""))] += value
+            if value is None:
+                continue
+            if commodity.startswith("SEC_"):
+                for account in balance.get("accounts", []):
+                    v6_securities[
+                        (account.get("account", ""), commodity, name)
+                    ] += value
+            else:
+                v6_h[(name, commodity)] += value
     new_h = {
         (row["subject"], row["currency"]): _dec(row["amount"])
         for row in new.get("purpose_balances", [])
@@ -73,9 +82,12 @@ def compare_reports(new: dict, v6: dict) -> list[dict]:
     for row in (report.get("account_purposes") or {}).get("rows", []):
         account = row.get("account", "")
         name = owners.get(row.get("owner_id", ""), row.get("owner_id", ""))
+        commodity = row.get("commodity", "")
+        if commodity.startswith("SEC_"):
+            continue
         value = _dec(row.get("units"))
         if value is not None:
-            v6_accounts[(account, name, row.get("commodity", ""))] += value
+            v6_accounts[(account, name, commodity)] += value
     new_accounts = {
         (row["account"], row["subject"], row["currency"]): _dec(row["amount"])
         for row in new.get("account_balances", [])
@@ -86,6 +98,21 @@ def compare_reports(new: dict, v6: dict) -> list[dict]:
             f"{key[0]}/{key[1]}/{key[2]}",
             new_accounts.get(key),
             v6_accounts.get(key),
+        )
+        if value is not None:
+            diffs.append(value)
+
+    # 2.5 证券数量（v6 把证券数量放在 h_native_balances 的 SEC_* 商品里）
+    new_securities = {
+        (row["account"], row["symbol"], row["fund"]): _dec(row["quantity"])
+        for row in new.get("securities", [])
+    }
+    for key in sorted(set(v6_securities) | set(new_securities)):
+        value = _diff(
+            "证券数量",
+            f"{key[0]}/{key[1]}/{key[2]}",
+            new_securities.get(key),
+            v6_securities.get(key),
         )
         if value is not None:
             diffs.append(value)

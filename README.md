@@ -73,7 +73,7 @@ python3.14 -m venv .venv
 .venv/bin/budget-tool tui --config real/config.yml --month 2025-11
 .venv/bin/budget-tool export --config real/config.yml --month 2025-11
 .venv/bin/budget-tool compare --config real/config.yml --v6-dir /tmp/v6-json \
-  --from 2023-08 --to 2025-11
+  --from 2023-08 --to 2025-12
 .venv/bin/pytest -q
 ```
 
