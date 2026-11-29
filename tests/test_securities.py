@@ -232,3 +232,49 @@ def test_repo_maturity_without_price_uses_income(tmp_path: Path) -> None:
     assert [(row.symbol, row.amount) for row in analysis.securities_realized] == [
         ("SEC_131810", Decimal("0.44"))
     ]
+
+
+def test_security_sell_can_contain_multiple_cost_lots(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Cash CNY
+            2026-01-01 open Assets:Sec SEC_159915
+            2026-01-01 open Equity:Init CNY
+
+            2026-02-28 * "期初"
+              Assets:Cash 1000 CNY
+              Equity:Init -1000 CNY
+
+            2026-03-10 * "买入1"
+              Assets:Sec 100 SEC_159915 {3.00 CNY}
+                fund: "投资"
+              Assets:Cash -300 CNY
+                fund: "投资"
+
+            2026-03-11 * "买入2"
+              Assets:Sec 100 SEC_159915 {4.00 CNY}
+                fund: "投资"
+              Assets:Cash -400 CNY
+                fund: "投资"
+
+            2026-03-20 * "多批次卖出"
+              Assets:Sec -100 SEC_159915 {3.00 CNY} @ 3.50 CNY
+                fund: "投资"
+              Assets:Sec -100 SEC_159915 {4.00 CNY} @ 3.50 CNY
+                fund: "投资"
+              Assets:Cash 700 CNY
+                fund: "投资"
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(CONFIG, encoding="utf-8")
+    (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
+
+    analysis = compute(tmp_path / "config.yml", "2026-03")
+
+    assert analysis.status == "certified"
+    assert analysis.securities == ()
+    assert analysis.securities_realized[0].amount == Decimal("0")

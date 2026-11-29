@@ -869,26 +869,36 @@ def _apply_securities(
     fee_legs = [leg for leg in legs if leg.root == "Expenses"]
     income_legs = [leg for leg in legs if leg.root == "Income"]
     if len(security_legs) == 2 and not cash_legs and not fee_legs and not income_legs:
-        return _apply_security_split(
-            security_legs, transaction, config, holdings
-        )
-    if len(security_legs) != 1 or len(cash_legs) != 1 or any(
+        return _apply_security_split(security_legs, transaction, config, holdings)
+    if len(cash_legs) != 1 or not security_legs or any(
         leg.root not in {"Assets", "Expenses", "Income"} for leg in legs
     ):
         raise RuleError(
             "SECURITIES_SHAPE_UNSUPPORTED",
-            "证券当前只支持一腿证券、一腿现金，可选手续费和盈亏",
+            "证券当前只支持至少一腿证券、一腿现金，可选手续费和盈亏",
             "把复杂的证券交易拆成买入/卖出/费用几笔",
         )
+
     security = security_legs[0]
     cash = cash_legs[0]
-    if security.cost_number is None:
+    if any(
+        leg.account != security.account
+        or leg.currency != security.currency
+        or leg.cost_currency != security.cost_currency
+        for leg in security_legs
+    ):
+        raise RuleError(
+            "SECURITIES_SHAPE_UNSUPPORTED",
+            "同一笔证券交易里的证券腿必须是同账户、同代码、同成本币种",
+            "把不同证券或不同账户拆成多笔",
+        )
+    if security.cost_number is None or security.cost_currency != config.currency:
         raise RuleError(
             "SECURITIES_COST_MISSING",
-            "证券分录没有成本",
+            "证券分录没有报告币种成本",
             "用 `{成本价 CNY}` 写法记录证券成本",
         )
-    if security.cost_currency != config.currency or cash.currency != config.currency:
+    if cash.currency != config.currency:
         raise RuleError(
             "SECURITIES_CURRENCY_UNSUPPORTED",
             "证券当前只支持报告币种",
@@ -901,7 +911,48 @@ def _apply_securities(
             "先只处理 CNY 费用",
         )
 
+    direction = security.number > 0
+    if any((leg.number > 0) != direction for leg in security_legs):
+        raise RuleError(
+            "SECURITIES_SHAPE_UNSUPPORTED",
+            "同一笔证券交易的证券腿方向必须一致",
+            "把买入和卖出拆开",
+        )
+    if any(leg.cost_number is None or leg.cost_currency != config.currency for leg in security_legs):
+        raise RuleError(
+            "SECURITIES_COST_MISSING",
+            "证券分录没有报告币种成本",
+            "每条证券腿都写 `{成本价 CNY}`",
+        )
+
     fund = _security_fund(config, security)
+    if any(_security_fund(config, leg) != fund for leg in security_legs):
+        raise RuleError(
+            "SECURITIES_FUND_MISMATCH",
+            "同一笔证券交易的证券腿用途不一致",
+            "所有证券腿写成同一个 fund",
+        )
+
+    prices = {leg.price_number for leg in security_legs if leg.price_number is not None}
+    if len(prices) > 1:
+        raise RuleError(
+            "SECURITIES_PRICE_MISMATCH",
+            "同一笔证券交易的成交价不一致",
+            "把不同成交价拆成多笔",
+        )
+    price = next(iter(prices)) if prices else None
+    if direction and (price is not None or income_legs):
+        raise RuleError(
+            "SECURITIES_SHAPE_UNSUPPORTED",
+            "证券买入不应带卖出价或收益",
+            "检查是否把卖出写成了买入",
+        )
+    if not direction and price is None and not income_legs:
+        raise RuleError(
+            "SECURITIES_PRICE_MISSING",
+            "证券卖出没有成交价",
+            "在证券分录上写 `@ 价格 CNY`",
+        )
 
     fee_total = sum((fee.number for fee in fee_legs), Decimal("0"))
     fee_default = Decimal("0")
@@ -926,50 +977,38 @@ def _apply_securities(
             )
         )
 
-    cost_date = security.cost_date or transaction.date
-    holding_key = (
-        security.account,
-        security.currency,
-        fund,
-        security.cost_currency,
-        cost_date,
-        security.cost_number,
+    total_quantity = sum((abs(leg.number) for leg in security_legs), Decimal("0"))
+    total_cost = sum(
+        (leg.cost_number * abs(leg.number) for leg in security_legs),
+        Decimal("0"),
     )
+    cash_in = cash.number
+    cash_out = -cash.number
 
-    if security.number > 0:
-        if security.price_number is not None or income_legs:
-            raise RuleError(
-                "SECURITIES_SHAPE_UNSUPPORTED",
-                "证券买入不应带卖出价或收益",
-                "检查是否把卖出写成了买入",
-            )
-        quantity = security.number
-        cost_total = security.cost_number * quantity
-        cash_out = -cash.number
-        if cash_out != cost_total + fee_total:
-            raise RuleError(
-                "SECURITIES_AMOUNT_MISMATCH",
-                "证券现金支出和成本+手续费不相等",
-                f"现金支出 {cash_out}，成本 {cost_total}，手续费 {fee_total}",
-            )
-        if cash.explicit is not None and len(cash.explicit) != 1:
-            raise RuleError(
-                "SECURITIES_FUND_UNSUPPORTED",
-                "证券买入现金腿只支持单一用途",
-                "把现金腿拆成多笔，或先做资金划拨",
-            )
+    if direction:
         if cash.explicit is not None:
-            cash_fund = cash.explicit[0].name
+            if len(cash.explicit) != 1 or cash.explicit[0].name != fund:
+                raise RuleError(
+                    "SECURITIES_FUND_MISMATCH",
+                    "证券腿和现金腿的用途不一致",
+                    f"现金腿写成 `{fund}`",
+                )
         else:
             cash_rule = config.accounts.get(cash.account)
             cash_fund = (
                 (cash_rule.fund or cash_rule.debs) if cash_rule is not None else None
             )
-        if cash_fund != fund:
+            if cash_fund != fund:
+                raise RuleError(
+                    "SECURITIES_FUND_MISMATCH",
+                    "证券腿和现金腿的用途不一致",
+                    f"两边都写成 `{fund}`，或先做用途划拨",
+                )
+        if cash_out != total_cost + fee_total:
             raise RuleError(
-                "SECURITIES_FUND_MISMATCH",
-                "证券腿和现金腿的用途不一致",
-                f"两边都写成 `{fund}`，或先做用途划拨",
+                "SECURITIES_AMOUNT_MISMATCH",
+                "证券现金支出和成本+手续费不相等",
+                f"现金支出 {cash_out}，成本 {total_cost}，手续费 {fee_total}",
             )
         current = balances.get((cash.account, fund, cash.currency), Decimal("0"))
         if current + cash.number < 0:
@@ -981,84 +1020,85 @@ def _apply_securities(
         _add(balances, cash.account, fund, cash.currency, cash.number)
         actual[(cash.account, cash.currency)] += cash.number
         allocation_events.append((transaction.date, fund, cash.currency, -cash.number))
-        old_quantity, old_cost = holdings.get(holding_key, (Decimal("0"), Decimal("0")))
-        holdings[holding_key] = (old_quantity + quantity, old_cost + cost_total)
+        for leg in security_legs:
+            key = (
+                leg.account,
+                leg.currency,
+                fund,
+                leg.cost_currency,
+                leg.cost_date or transaction.date,
+                leg.cost_number,
+            )
+            quantity = abs(leg.number)
+            cost = leg.cost_number * quantity
+            old_quantity, old_cost = holdings.get(key, (Decimal("0"), Decimal("0")))
+            holdings[key] = (old_quantity + quantity, old_cost + cost)
         return Decimal("0"), fee_default
 
-    if security.number < 0:
-        quantity = -security.number
-        cost_total = security.cost_number * quantity
-        cash_in = cash.number
-        if security.price_number is not None:
-            proceeds = security.price_number * quantity
-        elif income_legs:
-            # 逆回购到期等：没有单价，按实际到账倒推成交金额。
-            proceeds = cash_in + fee_total
-        else:
-            raise RuleError(
-                "SECURITIES_PRICE_MISSING",
-                "证券卖出没有成交价",
-                "在证券分录上写 `@ 价格 CNY`",
-            )
-        if cash_in != proceeds - fee_total:
-            raise RuleError(
-                "SECURITIES_AMOUNT_MISMATCH",
-                "证券现金流入和成交价-手续费不相等",
-                f"现金流入 {cash_in}，成交 {proceeds}，手续费 {fee_total}",
-            )
-        income_total = sum((income.number for income in income_legs), Decimal("0"))
-        gain = -income_total
-        if gain != proceeds - cost_total:
-            raise RuleError(
-                "SECURITIES_GAIN_MISMATCH",
-                "证券已实现盈亏和成交价-成本不相等",
-                f"收益 {gain}，成交 {proceeds}，成本 {cost_total}",
-            )
-
-        old_quantity, old_cost = holdings.get(
-            holding_key, (Decimal("0"), Decimal("0"))
+    # 卖出：支持一笔交易里多个成本批次。
+    proceeds = price * total_quantity if price is not None else cash_in + fee_total
+    if cash_in != proceeds - fee_total:
+        raise RuleError(
+            "SECURITIES_AMOUNT_MISMATCH",
+            "证券现金流入和成交价-手续费不相等",
+            f"现金流入 {cash_in}，成交 {proceeds}，手续费 {fee_total}",
         )
+    income_total = sum((income.number for income in income_legs), Decimal("0"))
+    gain = -income_total
+    if gain != proceeds - total_cost:
+        raise RuleError(
+            "SECURITIES_GAIN_MISMATCH",
+            "证券已实现盈亏和成交价-成本不相等",
+            f"收益 {gain}，成交 {proceeds}，成本 {total_cost}",
+        )
+    for leg in security_legs:
+        key = (
+            leg.account,
+            leg.currency,
+            fund,
+            leg.cost_currency,
+            leg.cost_date or transaction.date,
+            leg.cost_number,
+        )
+        quantity = abs(leg.number)
+        cost = leg.cost_number * quantity
+        old_quantity, old_cost = holdings.get(key, (Decimal("0"), Decimal("0")))
         if old_quantity < quantity:
             raise RuleError(
                 "SECURITIES_LOT_MISSING",
                 "卖出的成本批次不存在或数量不足",
-                f"检查 {security.currency} 的成本日期/成本价是否和买入一致",
+                f"检查 {leg.currency} 的成本日期/成本价是否和买入一致",
             )
         new_quantity = old_quantity - quantity
-        new_cost = old_cost - cost_total
         if new_quantity == 0:
-            holdings.pop(holding_key, None)
+            holdings.pop(key, None)
         else:
-            holdings[holding_key] = (new_quantity, new_cost)
+            holdings[key] = (new_quantity, old_cost - cost)
 
-        if cash.explicit is not None:
-            cash_slices = tuple(cash.explicit)
-        else:
-            cash_rule = config.accounts.get(cash.account)
-            cash_fund = (
-                (cash_rule.fund or cash_rule.dibs) if cash_rule is not None else None
-            ) or fund
-            cash_slices = (Slice(cash_fund, cash_in),)
-        if sum((item.amount for item in cash_slices), Decimal("0")) != cash_in:
-            raise RuleError(
-                "SECURITIES_AMOUNT_MISMATCH",
-                "卖出现金腿的用途金额合计不等于现金流入",
-                "检查现金腿的 fund 切片金额",
-            )
-        for item in cash_slices:
-            _add(balances, cash.account, item.name, cash.currency, item.amount)
-            actual[(cash.account, cash.currency)] += item.amount
-            allocation_events.append(
-                (transaction.date, item.name, cash.currency, -item.amount)
-            )
+    if cash.explicit is not None:
+        cash_slices = tuple(cash.explicit)
+    else:
+        cash_rule = config.accounts.get(cash.account)
+        cash_fund = (
+            (cash_rule.fund or cash_rule.dibs) if cash_rule is not None else None
+        ) or fund
+        cash_slices = (Slice(cash_fund, cash_in),)
+    if sum((item.amount for item in cash_slices), Decimal("0")) != cash_in:
+        raise RuleError(
+            "SECURITIES_AMOUNT_MISMATCH",
+            "卖出现金腿的用途金额合计不等于现金流入",
+            "检查现金腿的 fund 切片金额",
+        )
+    for item in cash_slices:
+        _add(balances, cash.account, item.name, cash.currency, item.amount)
+        actual[(cash.account, cash.currency)] += item.amount
+        allocation_events.append(
+            (transaction.date, item.name, cash.currency, -item.amount)
+        )
 
-        key = (security.account, security.currency, fund, config.currency)
-        realized[key] = realized.get(key, Decimal("0")) + gain
-        return Decimal("0"), fee_default
-
-    raise RuleError(
-        "NO_AMOUNT", "证券分录数量不能为零", "删除这条空分录"
-    )
+    key = (security.account, security.currency, fund, config.currency)
+    realized[key] = realized.get(key, Decimal("0")) + gain
+    return Decimal("0"), fee_default
 
 def _apply(
     transaction: Transaction,
