@@ -1,0 +1,2 @@
+# Build dependency only; the executable does not need Python installed.
+pyinstaller==6.16.0
