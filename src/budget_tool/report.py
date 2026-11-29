@@ -122,6 +122,28 @@ def _render_report(analysis: Analysis) -> str:
         else:
             lines.append("  （没有设上限的科目）")
 
+    lines.extend(["", "【增值目标（自然月）】"])
+    if analysis.allocations:
+        allocation_rows = [
+            (
+                row.subject,
+                "—" if row.plan is None else _money(row.plan),
+                _money(row.actual),
+                "—" if row.difference is None else _money(row.difference),
+                _money(row.balance),
+                row.status,
+            )
+            for row in analysis.allocations
+        ]
+        lines.extend(
+            _table(
+                ("用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
+                allocation_rows,
+            )
+        )
+    else:
+        lines.append("  （没有设增值目标的科目）")
+
     lines.extend(["", "【用途汇总】"])
     purpose_totals: dict[str, Decimal] = defaultdict(Decimal)
     for row in analysis.balances:
@@ -181,8 +203,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
-            "注：当前为里程碑 3，已计算限额周期与最多可花；"
-            "增值目标、证券、查询导出和终端界面尚未实现。",
+            "注：当前为里程碑 3b-1，已计算自然月增值目标；"
+            "发薪周期跨月拆行、证券、查询导出和终端界面尚未实现。",
         ]
     )
     return "\n".join(lines) + "\n"

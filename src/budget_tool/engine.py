@@ -11,6 +11,7 @@ from .config import load_config
 from .errors import InputError
 from .ledger import Transaction, load_ledger
 from .model import (
+    AllocationRow,
     Analysis,
     BalanceRow,
     CapInfo,
@@ -24,7 +25,7 @@ from .model import (
     TrackingRow,
     UnbudgetedRow,
 )
-from .periods import CapPeriod, cap_at, expense_targets
+from .periods import CapPeriod, allocation_targets, cap_at, expense_targets
 from .plan import load_plan
 from .tags import parse_tag, parse_tracking
 
@@ -836,6 +837,86 @@ def _limit_rows(
     return tuple(rows), tuple(issues)
 
 
+def _subject_totals(
+    balances: dict[tuple[str, str, str], Decimal], currency: str
+) -> dict[str, Decimal]:
+    totals: dict[str, Decimal] = defaultdict(Decimal)
+    for (_account, subject, item_currency), amount in balances.items():
+        if item_currency == currency:
+            totals[subject] += amount
+    return dict(totals)
+
+
+def _allocation_rows(
+    plan,
+    start: date,
+    start_balances: dict[tuple[str, str, str], Decimal],
+    end_balances: dict[tuple[str, str, str], Decimal],
+    config,
+) -> tuple[tuple[AllocationRow, ...], tuple[Issue, ...]]:
+    """按自然月给出增值目标的计划、实际、差额和期末余额。"""
+
+    targets = allocation_targets(plan, start.year, start.month)
+    start_totals = _subject_totals(start_balances, config.currency)
+    end_totals = _subject_totals(end_balances, config.currency)
+    declared = set(plan.purposes)
+    rows: list[AllocationRow] = []
+    issues: list[Issue] = []
+    at = Source(str(config.path), 0)
+
+    for subject, target in sorted(targets.items()):
+        if target.kind == "null":
+            issues.append(
+                Issue(
+                    code="ALLOCATION_TARGET_NULL",
+                    at=at,
+                    problem="这个增值目标写了 null，还没决定",
+                    evidence=f"`allocation_targets.{subject}` 是 null",
+                    fix=f"把 `{subject}` 改成金额，或改成 `not_assessed`",
+                    after="确定后即可计算差额",
+                )
+            )
+            continue
+        actual = end_totals.get(subject, Decimal("0")) - start_totals.get(
+            subject, Decimal("0")
+        )
+        balance = end_totals.get(subject, Decimal("0"))
+        if target.kind == "not_assessed":
+            rows.append(
+                AllocationRow(
+                    subject=subject,
+                    currency=config.currency,
+                    plan=None,
+                    actual=actual,
+                    difference=None,
+                    balance=balance,
+                    status="不考核",
+                )
+            )
+            continue
+        plan_amount = target.amount or Decimal("0")
+        difference = actual - plan_amount
+        status = "达标" if difference >= 0 else "未达标"
+        if (
+            subject not in start_totals
+            and subject not in end_totals
+            and subject not in declared
+        ):
+            status = "科目未出现"
+        rows.append(
+            AllocationRow(
+                subject=subject,
+                currency=config.currency,
+                plan=plan_amount,
+                actual=actual,
+                difference=difference,
+                balance=balance,
+                status=status,
+            )
+        )
+    return tuple(rows), tuple(issues)
+
+
 def _pending(
     config,
     plan,
@@ -859,6 +940,7 @@ def _pending(
         events=(),
         cap=None,
         limits=(),
+        allocations=(),
         income_default=Decimal("0"),
         expense_default=Decimal("0"),
         debt_borrowed=Decimal("0"),
@@ -905,9 +987,15 @@ def compute(config_path: Path, month: str) -> Analysis:
     if cap is not None and cap.start <= config.cutover:
         cap_start_debs = _debs_cash(balances, config)
 
+    month_start_balances: dict[tuple[str, str, str], Decimal] | None = None
+    if start <= config.cutover:
+        month_start_balances = dict(balances)
+
     for transaction in transactions:
         if cap is not None and cap_start_debs is None and transaction.date >= cap.start:
             cap_start_debs = _debs_cash(balances, config)
+        if month_start_balances is None and transaction.date >= start:
+            month_start_balances = dict(balances)
         try:
             _apply(
                 transaction,
@@ -927,6 +1015,15 @@ def compute(config_path: Path, month: str) -> Analysis:
 
     if issues:
         return _pending(config, plan, start, end, as_of, tuple(issues))
+
+    if month_start_balances is None:
+        month_start_balances = dict(balances)
+
+    allocations, allocation_issues = _allocation_rows(
+        plan, start, month_start_balances, balances, config
+    )
+    if allocation_issues:
+        return _pending(config, plan, start, end, as_of, allocation_issues)
 
     for (account, currency), actual_amount in actual.items():
         subject_total = sum(
@@ -1023,6 +1120,7 @@ def compute(config_path: Path, month: str) -> Analysis:
         events=tuple(events),
         cap=cap_info,
         limits=limits,
+        allocations=allocations,
         income_default=month_income_default,
         expense_default=month_expense_default,
         debt_borrowed=month_borrowed,

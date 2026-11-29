@@ -151,6 +151,19 @@ class CapInfo:
 
 
 @dataclass(frozen=True)
+class AllocationRow:
+    """一个增值目标在某自然月的计划、实际、差额和期末余额。"""
+
+    subject: str
+    currency: str
+    plan: Decimal | None
+    actual: Decimal
+    difference: Decimal | None
+    balance: Decimal
+    status: str
+
+
+@dataclass(frozen=True)
 class LimitRow:
     """一个限额目标的计划、实际和最多可花。"""
 
@@ -200,6 +213,7 @@ class Analysis:
     events: tuple[FlowEvent, ...]
     cap: CapInfo | None
     limits: tuple[LimitRow, ...]
+    allocations: tuple[AllocationRow, ...]
     income_default: Decimal
     expense_default: Decimal
     debt_borrowed: Decimal
