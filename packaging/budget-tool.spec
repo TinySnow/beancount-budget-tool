@@ -30,8 +30,9 @@ analysis = Analysis(
     hiddenimports=hidden,
     excludes=["pytest", "tests"],
 )
+archive = PYZ(analysis.pure)
 exe = EXE(
-    analysis.pure,
+    archive,
     analysis.scripts,
     analysis.binaries,
     analysis.datas,
