@@ -1,0 +1,96 @@
+"""里程碑 1 的最小数据模型。
+
+这里只放跨模块共享的只读数据；规则和计算不写在这个文件里。
+"""
+
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Source:
+    """账本或配置文件中的一个位置，用于错误定位和下钻。"""
+
+    file: str
+    line: int
+
+    def __str__(self) -> str:
+        return f"{self.file}:{self.line}"
+
+
+@dataclass(frozen=True)
+class AccountRule:
+    """`config.yml` 中按账户覆盖的默认值。"""
+
+    fund: str | None = None
+    dibs: str | None = None
+    debs: str | None = None
+    payable: bool = True
+
+
+@dataclass(frozen=True)
+class Config:
+    """结构化配置。里程碑 1 只读取主流程需要的字段。"""
+
+    path: Path
+    ledger: Path
+    budgets: Path
+    cutover: date
+    income_purpose: str
+    expense_purpose: str
+    expense_category: str
+    income_category: str
+    cycle_mode: str
+    currency: str
+    accounts: dict[str, AccountRule]
+    debug: bool = False
+
+
+@dataclass(frozen=True)
+class Plan:
+    """内容化配置。里程碑 1 只校验周期键，不计算目标。"""
+
+    path: Path
+    periods: dict[str, dict]
+
+
+@dataclass(frozen=True)
+class BalanceRow:
+    """某个账户、某个用途、某个币种的期末余额。"""
+
+    account: str
+    subject: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class Issue:
+    """一条待审问题，固定包含四段说明。"""
+
+    code: str
+    at: Source | None
+    problem: str
+    evidence: str
+    fix: str
+    after: str
+
+
+@dataclass(frozen=True)
+class Analysis:
+    """一次计算的完整结果。
+
+    待审时 `balances` 为空：只要存在待审，就不输出任何报告数字。
+    """
+
+    status: str
+    config: Config
+    plan: Plan
+    period_start: date
+    period_end: date
+    as_of: date
+    balances: tuple[BalanceRow, ...]
+    income_default: Decimal
+    issues: tuple[Issue, ...]

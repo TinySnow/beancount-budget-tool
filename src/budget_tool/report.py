@@ -1,0 +1,101 @@
+"""把 `Analysis` 渲染成中文文本报告或待审清单。"""
+
+import unicodedata
+from decimal import Decimal
+
+from .model import Analysis
+
+
+def _width(text: str) -> int:
+    """按中日韩全角字符宽度计算显示宽度。"""
+
+    return sum(2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in text)
+
+
+def _pad(text: str, width: int, right: bool = False) -> str:
+    padding = " " * max(0, width - _width(text))
+    return padding + text if right else text + padding
+
+
+def _money(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." not in text:
+        return text + ".00"
+    whole, fraction = text.split(".", 1)
+    if len(fraction) < 2:
+        fraction += "0" * (2 - len(fraction))
+    return f"{whole}.{fraction}"
+
+
+def _issue_text(issue) -> str:
+    location = str(issue.at) if issue.at is not None else "未知位置"
+    lines = [
+        f"文件：{location}",
+        f"问题：{issue.problem}",
+        f"证据：{issue.evidence}",
+        f"怎么改：{issue.fix}",
+        f"改完预期：{issue.after}",
+    ]
+    return "\n".join("   " + line for line in lines)
+
+
+def _render_pending(analysis: Analysis) -> str:
+    header = (
+        f"{analysis.period_start:%Y-%m} 待审清单"
+        f"（共 {len(analysis.issues)} 条，统计截止 {analysis.as_of:%Y-%m-%d}）"
+    )
+    blocks = [header, ""]
+    for index, issue in enumerate(analysis.issues, start=1):
+        blocks.append(f"{index}. [{issue.code}]")
+        blocks.append(_issue_text(issue))
+        blocks.append("")
+    return "\n".join(blocks).rstrip() + "\n"
+
+
+def _render_report(analysis: Analysis) -> str:
+    config = analysis.config
+    lines = [
+        (
+            f"{analysis.period_start:%Y-%m} 预算报告"
+            f"（自然月 {analysis.period_start:%Y-%m-%d} ~ {analysis.period_end:%Y-%m-%d}，"
+            f"统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
+        ),
+        "",
+        "【用途余额】",
+    ]
+
+    rows = [
+        ("账户", "用途", "余额"),
+        *[(row.account, row.subject, _money(row.amount)) for row in analysis.balances],
+    ]
+    widths = [max(_width(row[index]) for row in rows) for index in range(3)]
+    for index, row in enumerate(rows):
+        lines.append(
+            "  "
+            + _pad(row[0], widths[0])
+            + "  "
+            + _pad(row[1], widths[1])
+            + "  "
+            + _pad(row[2], widths[2], right=True)
+        )
+
+    lines.extend(
+        [
+            "",
+            "【默认值】",
+            f"  默认收入用途：{config.income_purpose}",
+            f"  默认支出用途：{config.expense_purpose}",
+            f"  默认消费类别：{config.expense_category}",
+            f"  默认收入类别：{config.income_category}",
+            f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def render(analysis: Analysis) -> str:
+    """根据状态选择报告或待审清单；待审时不输出任何数字。"""
+
+    if analysis.status == "pending":
+        return _render_pending(analysis)
+    return _render_report(analysis)

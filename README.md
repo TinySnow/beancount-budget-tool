@@ -1,8 +1,8 @@
 # beancount-budget
 
-从 Beancount 账本核对预算用途、消费类别和可花金额，并生成预算报告与现金流量表。
+从 Beancount 账本核对预算用途、消费类别和可花金额，并生成预算报告。
 
-当前阶段：**里程碑 0**。仓库里只有决策、架构概要和路线图，还没有业务代码。
+当前阶段：**里程碑 1**。只做例 1 的最小闭环；现金流量表等以后再说。
 
 ## 三份输入
 
@@ -11,6 +11,17 @@
 - `budget.yml`：内容化配置。用途/类别的计划金额、周期时间线、消费上限。
 
 程序不保存审批状态、数据库、中间账本，也不生成需要用户维护的中间文件。除用户显式要求的导出外，不写文件。
+
+## 当前实现（里程碑 1）
+
+只支持例 1 的两种交易形态：工资入账、资产之间虚拟划拨。多切片、消费、证券、周期目标、期初拆分都还没做。
+
+```bash
+python3.14 -m venv .venv
+.venv/bin/pip install -e '.[dev]'
+.venv/bin/budget-tool report --config examples/example_01/config.yml --month 2026-10
+.venv/bin/pytest -q
+```
 
 ## 设计原则
 
@@ -32,7 +43,7 @@ beancount-budget/
 │   └── 路线图.md
 ├── src/budget_tool/
 │   ├── 输入层：config.py plan.py tags.py ledger.py yaml_strict.py
-│   ├── 规则层：resolve.py book.py securities.py periods.py cashflow.py
+│   ├── 规则层：resolve.py book.py securities.py periods.py
 │   ├── 投影层：report.py query.py suggest.py
 │   ├── 编排层：engine.py
 │   └── 入口层：cli.py tui/
@@ -51,3 +62,4 @@ beancount-budget/
 - 市值估值、外币折算、逐笔负债清算。
 - 独立审批状态、数据库、中间账本。
 - 终端内编辑配置（配置只读，修改仍靠编辑器改 YAML）。
+- 现金流量表（以后再说，不纳入当前里程碑）。

@@ -1,0 +1,15 @@
+ledger: main.bean
+budgets: budget.yml
+cutover: '2026-10-01'
+
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 待支出资金
+  expense_category: 生活开销
+  income_category: 已收入资金
+
+cycle:
+  mode: month
+
+report:
+  currency: CNY

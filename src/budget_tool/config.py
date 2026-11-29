@@ -1,0 +1,177 @@
+"""读取并校验 `config.yml`。
+
+里程碑 1 只支持例 1 需要的主流程字段；未实现的字段如果会影响计算，
+就明确报错，不静默忽略。
+"""
+
+from datetime import date
+from pathlib import Path
+
+import yaml
+
+from .errors import InputError
+from .model import AccountRule, Config
+
+_TOP_LEVEL = {
+    "ledger",
+    "budgets",
+    "cutover",
+    "defaults",
+    "accounts",
+    "opening",
+    "cycle",
+    "report",
+    "cache",
+    "debug",
+}
+_DEFAULT_KEYS = {
+    "income_purpose",
+    "expense_purpose",
+    "expense_category",
+    "income_category",
+}
+_ACCOUNT_KEYS = {"fund", "dibs", "debs", "payable"}
+
+
+def _read_yaml(path: Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise InputError(f"无法读取配置文件：{exc}", str(path)) from exc
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise InputError(f"YAML 解析失败：{exc}", str(path)) from exc
+    if not isinstance(data, dict):
+        raise InputError("配置文件顶层必须是映射", str(path))
+    return data
+
+
+def _required_text(data: dict, key: str, path: Path) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise InputError(f"字段 `{key}` 必须是非空字符串", str(path))
+    return value.strip()
+
+
+def _optional_text(data: dict, key: str, default: str | None, path: Path) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise InputError(f"字段 `{key}` 必须是非空字符串", str(path))
+    return value.strip()
+
+
+def load_config(path: Path) -> Config:
+    """读取 config.yml，返回只读配置。"""
+
+    path = Path(path).resolve()
+    data = _read_yaml(path)
+
+    unknown = set(data) - _TOP_LEVEL
+    if unknown:
+        raise InputError(f"未知配置字段：{', '.join(sorted(unknown))}", str(path))
+
+    ledger_raw = _required_text(data, "ledger", path)
+    budgets_raw = _required_text(data, "budgets", path)
+    ledger = Path(ledger_raw)
+    budgets = Path(budgets_raw)
+    if not ledger.is_absolute():
+        ledger = (path.parent / ledger).resolve()
+    if not budgets.is_absolute():
+        budgets = (path.parent / budgets).resolve()
+    if not ledger.is_file():
+        raise InputError("账本文件不存在", str(ledger))
+    if not budgets.is_file():
+        raise InputError("预算文件不存在", str(budgets))
+
+    cutover_raw = data.get("cutover")
+    if isinstance(cutover_raw, date):
+        raise InputError("`cutover` 必须用引号写成字符串", str(path))
+    if not isinstance(cutover_raw, str):
+        raise InputError("`cutover` 必须是 YYYY-MM-DD 字符串", str(path))
+    try:
+        cutover = date.fromisoformat(cutover_raw)
+    except ValueError as exc:
+        raise InputError("`cutover` 必须是 YYYY-MM-DD", str(path)) from exc
+    if cutover.day != 1:
+        raise InputError("`cutover` 必须是某月 1 日", str(path))
+
+    defaults = data.get("defaults")
+    if not isinstance(defaults, dict):
+        raise InputError("`defaults` 必须是映射", str(path))
+    unknown = set(defaults) - _DEFAULT_KEYS
+    if unknown:
+        raise InputError(f"`defaults` 未知字段：{', '.join(sorted(unknown))}", str(path))
+    income_purpose = _optional_text(defaults, "income_purpose", "已收入资金", path)
+    expense_purpose = _optional_text(defaults, "expense_purpose", "待支出资金", path)
+    expense_category = _required_text(defaults, "expense_category", path)
+    income_category = _optional_text(defaults, "income_category", income_purpose, path)
+
+    cycle = data.get("cycle") or {}
+    if not isinstance(cycle, dict):
+        raise InputError("`cycle` 必须是映射", str(path))
+    unknown = set(cycle) - {"mode"}
+    if unknown:
+        raise InputError(f"`cycle` 未知字段：{', '.join(sorted(unknown))}", str(path))
+    cycle_mode = cycle.get("mode", "month")
+    if cycle_mode not in {"month", "salary"}:
+        raise InputError("`cycle.mode` 只能是 month 或 salary", str(path))
+
+    report = data.get("report")
+    if not isinstance(report, dict):
+        raise InputError("`report` 必须是映射", str(path))
+    unknown = set(report) - {"currency"}
+    if unknown:
+        raise InputError(f"`report` 未知字段：{', '.join(sorted(unknown))}", str(path))
+    currency = _required_text(report, "currency", path)
+
+    accounts_raw = data.get("accounts") or {}
+    if not isinstance(accounts_raw, dict):
+        raise InputError("`accounts` 必须是映射", str(path))
+    accounts: dict[str, AccountRule] = {}
+    for account, raw in accounts_raw.items():
+        if not isinstance(account, str) or not account.startswith("Assets:"):
+            raise InputError("`accounts` 的键必须是 Assets: 开头的账户", str(path))
+        if not isinstance(raw, dict):
+            raise InputError(f"账户 `{account}` 的规则必须是映射", str(path))
+        unknown = set(raw) - _ACCOUNT_KEYS
+        if unknown:
+            raise InputError(
+                f"账户 `{account}` 未知字段：{', '.join(sorted(unknown))}", str(path)
+            )
+        fund = _optional_text(raw, "fund", None, path)
+        dibs = _optional_text(raw, "dibs", None, path)
+        debs = _optional_text(raw, "debs", None, path)
+        payable = raw.get("payable", True)
+        if not isinstance(payable, bool):
+            raise InputError(f"账户 `{account}` 的 payable 必须是布尔值", str(path))
+        if fund and (dibs or debs):
+            raise InputError(
+                f"账户 `{account}` 不要同时配置 fund 和 dibs/debs", str(path)
+            )
+        accounts[account] = AccountRule(fund=fund, dibs=dibs, debs=debs, payable=payable)
+
+    opening = data.get("opening")
+    if opening:
+        raise InputError("里程碑 1 暂不支持期初拆分", str(path))
+
+    debug = data.get("debug", False)
+    if not isinstance(debug, bool):
+        raise InputError("`debug` 必须是布尔值", str(path))
+
+    return Config(
+        path=path,
+        ledger=ledger,
+        budgets=budgets,
+        cutover=cutover,
+        income_purpose=income_purpose or "已收入资金",
+        expense_purpose=expense_purpose or "待支出资金",
+        expense_category=expense_category,
+        income_category=income_category or income_purpose or "已收入资金",
+        cycle_mode=str(cycle_mode),
+        currency=currency,
+        accounts=accounts,
+        debug=debug,
+    )
