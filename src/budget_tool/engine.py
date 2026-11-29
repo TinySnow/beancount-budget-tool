@@ -25,7 +25,7 @@ from .model import (
     TrackingRow,
     UnbudgetedRow,
 )
-from .periods import CapPeriod, allocation_targets, cap_at, expense_targets
+from .periods import CapPeriod, allocation_targets, cap_at, cycle_at, expense_targets
 from .plan import load_plan
 from .tags import parse_tag, parse_tracking
 
@@ -849,14 +849,15 @@ def _subject_totals(
 
 def _allocation_rows(
     plan,
-    start: date,
+    month_start: date,
+    month_label: str,
     start_balances: dict[tuple[str, str, str], Decimal],
     end_balances: dict[tuple[str, str, str], Decimal],
     config,
 ) -> tuple[tuple[AllocationRow, ...], tuple[Issue, ...]]:
     """按自然月给出增值目标的计划、实际、差额和期末余额。"""
 
-    targets = allocation_targets(plan, start.year, start.month)
+    targets = allocation_targets(plan, month_start.year, month_start.month)
     start_totals = _subject_totals(start_balances, config.currency)
     end_totals = _subject_totals(end_balances, config.currency)
     declared = set(plan.purposes)
@@ -891,6 +892,7 @@ def _allocation_rows(
                     difference=None,
                     balance=balance,
                     status="不考核",
+                    month=month_label,
                 )
             )
             continue
@@ -912,6 +914,7 @@ def _allocation_rows(
                 difference=difference,
                 balance=balance,
                 status=status,
+                month=month_label,
             )
         )
     return tuple(rows), tuple(issues)
@@ -924,6 +927,7 @@ def _pending(
     end: date,
     as_of: date,
     issues: tuple[Issue, ...],
+    mode: str = "month",
 ) -> Analysis:
     return Analysis(
         status="pending",
@@ -946,25 +950,58 @@ def _pending(
         debt_borrowed=Decimal("0"),
         debt_repaid=Decimal("0"),
         issues=issues,
+        mode=mode,
     )
 
 
-def compute(config_path: Path, month: str) -> Analysis:
-    """读入三份输入，算出一个月的用途余额、消费和限额。"""
+def _next_month_start(day: date) -> date:
+    if day.month == 12:
+        return date(day.year + 1, 1, 1)
+    return date(day.year, day.month + 1, 1)
+
+
+def compute(
+    config_path: Path,
+    month: str | None = None,
+    cycle_start: str | None = None,
+) -> Analysis:
+    """读入三份输入，算出月报或发薪周期报告。"""
 
     config = load_config(Path(config_path))
     plan = load_plan(config.budgets)
-    start, end, as_of = month_bounds(month)
+
+    if cycle_start is not None:
+        try:
+            start = date.fromisoformat(cycle_start)
+        except ValueError as exc:
+            raise InputError("`--cycle` 必须是 YYYY-MM-DD") from exc
+        cap = cycle_at(plan, start)
+        if cap is None:
+            raise InputError("budget.yml 里没有这个周期起点", str(config.budgets))
+        end = cap.end
+        today = date.today()
+        as_of = end if end is not None and end <= today else today
+        if as_of < start:
+            raise InputError("这个周期还没有开始")
+        mode = "salary"
+        period_end = end if end is not None else as_of
+    else:
+        if month is None:
+            raise InputError("请提供 --month 或 --cycle")
+        start, end, as_of = month_bounds(month)
+        mode = "month"
+        cap = cap_at(plan, as_of)
+        period_end = end
 
     transactions, opening_actual, ledger_issues = load_ledger(
         config.ledger, config.cutover, as_of, config.currency
     )
     if ledger_issues:
-        return _pending(config, plan, start, end, as_of, ledger_issues)
+        return _pending(config, plan, start, period_end, as_of, ledger_issues, mode)
 
     opening_issues = _opening_issues(config, opening_actual)
     if opening_issues:
-        return _pending(config, plan, start, end, as_of, opening_issues)
+        return _pending(config, plan, start, period_end, as_of, opening_issues, mode)
 
     balances: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
     for (account, currency, subject), amount in config.opening.items():
@@ -974,6 +1011,29 @@ def compute(config_path: Path, month: str) -> Analysis:
     for (account, currency), amount in opening_actual.items():
         actual[(account, currency)] += amount
 
+    # 报告期内按自然月切窗口；工资周期可能跨月。
+    month_windows: list[tuple[date, date, date]] = []
+    if mode == "salary":
+        cursor = date(start.year, start.month, 1)
+        while cursor <= as_of:
+            month_end = date(cursor.year, cursor.month, monthrange(cursor.year, cursor.month)[1])
+            window_start = max(cursor, start)
+            window_end = min(month_end, as_of)
+            month_windows.append((cursor, window_start, window_end))
+            cursor = _next_month_start(cursor)
+    else:
+        month_windows = [(start, start, as_of)]
+
+    boundaries: set[date] = {window_start for _month, window_start, _end in month_windows}
+    for _month, _window_start, window_end in month_windows:
+        if window_end < as_of:
+            boundaries.add(_next_month_start(window_end))
+    pending_boundaries = sorted(boundaries)
+    snapshots: dict[date, dict[tuple[str, str, str], Decimal]] = {}
+    while pending_boundaries and pending_boundaries[0] <= config.cutover:
+        boundary = pending_boundaries.pop(0)
+        snapshots[boundary] = dict(balances)
+
     unbudgeted: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     expenses: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
@@ -982,20 +1042,16 @@ def compute(config_path: Path, month: str) -> Analysis:
     events: list[FlowEvent] = []
     issues: list[Issue] = []
 
-    cap = cap_at(plan, as_of)
     cap_start_debs: Decimal | None = None
     if cap is not None and cap.start <= config.cutover:
         cap_start_debs = _debs_cash(balances, config)
 
-    month_start_balances: dict[tuple[str, str, str], Decimal] | None = None
-    if start <= config.cutover:
-        month_start_balances = dict(balances)
-
     for transaction in transactions:
+        while pending_boundaries and pending_boundaries[0] <= transaction.date:
+            boundary = pending_boundaries.pop(0)
+            snapshots[boundary] = dict(balances)
         if cap is not None and cap_start_debs is None and transaction.date >= cap.start:
             cap_start_debs = _debs_cash(balances, config)
-        if month_start_balances is None and transaction.date >= start:
-            month_start_balances = dict(balances)
         try:
             _apply(
                 transaction,
@@ -1013,17 +1069,13 @@ def compute(config_path: Path, month: str) -> Analysis:
             issues.append(_issue(transaction, error))
             break
 
+    for boundary in pending_boundaries:
+        snapshots[boundary] = dict(balances)
+    if cap is not None and cap_start_debs is None:
+        cap_start_debs = _debs_cash(balances, config)
+
     if issues:
-        return _pending(config, plan, start, end, as_of, tuple(issues))
-
-    if month_start_balances is None:
-        month_start_balances = dict(balances)
-
-    allocations, allocation_issues = _allocation_rows(
-        plan, start, month_start_balances, balances, config
-    )
-    if allocation_issues:
-        return _pending(config, plan, start, end, as_of, allocation_issues)
+        return _pending(config, plan, start, period_end, as_of, tuple(issues), mode)
 
     for (account, currency), actual_amount in actual.items():
         subject_total = sum(
@@ -1036,6 +1088,29 @@ def compute(config_path: Path, month: str) -> Analysis:
             raise RuntimeError(
                 f"内部对账失败：{account} {currency} 账户余额 {actual_amount}，用途合计 {subject_total}"
             )
+
+    allocations: list[AllocationRow] = []
+    for month_start, window_start, window_end in month_windows:
+        start_balances = snapshots.get(window_start)
+        if start_balances is None:
+            raise RuntimeError(f"内部错误：缺少 {window_start} 的余额快照")
+        if window_end == as_of:
+            end_balances = balances
+        else:
+            end_balances = snapshots.get(_next_month_start(window_end))
+            if end_balances is None:
+                raise RuntimeError(f"内部错误：缺少 {window_end} 的期末余额快照")
+        rows, allocation_issues = _allocation_rows(
+            plan,
+            month_start,
+            f"{month_start:%Y-%m}",
+            start_balances,
+            end_balances,
+            config,
+        )
+        if allocation_issues:
+            return _pending(config, plan, start, period_end, as_of, allocation_issues, mode)
+        allocations.extend(rows)
 
     rows = tuple(
         BalanceRow(account=account, subject=subject, currency=currency, amount=amount)
@@ -1102,7 +1177,7 @@ def compute(config_path: Path, month: str) -> Analysis:
             debs_start,
         )
         if limit_issues:
-            return _pending(config, plan, start, end, as_of, limit_issues)
+            return _pending(config, plan, start, period_end, as_of, limit_issues, mode)
         cap_info = CapInfo(start=cap.start, end=cap.end)
 
     return Analysis(
@@ -1110,7 +1185,7 @@ def compute(config_path: Path, month: str) -> Analysis:
         config=config,
         plan=plan,
         period_start=start,
-        period_end=end,
+        period_end=period_end,
         as_of=as_of,
         balances=rows,
         expenses=expense_rows,
@@ -1120,10 +1195,11 @@ def compute(config_path: Path, month: str) -> Analysis:
         events=tuple(events),
         cap=cap_info,
         limits=limits,
-        allocations=allocations,
+        allocations=tuple(allocations),
         income_default=month_income_default,
         expense_default=month_expense_default,
         debt_borrowed=month_borrowed,
         debt_repaid=month_repaid,
         issues=(),
+        mode=mode,
     )

@@ -161,6 +161,7 @@ class AllocationRow:
     difference: Decimal | None
     balance: Decimal
     status: str
+    month: str = ""
 
 
 @dataclass(frozen=True)
@@ -219,3 +220,4 @@ class Analysis:
     debt_borrowed: Decimal
     debt_repaid: Decimal
     issues: tuple[Issue, ...]
+    mode: str = "month"

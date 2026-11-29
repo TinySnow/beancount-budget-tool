@@ -68,14 +68,23 @@ def _render_pending(analysis: Analysis) -> str:
 
 def _render_report(analysis: Analysis) -> str:
     config = analysis.config
-    lines = [
-        (
+    if analysis.mode == "salary":
+        end_text = (
+            f"{analysis.period_end:%Y-%m-%d}"
+            if analysis.cap is not None and analysis.cap.end is not None
+            else "未结束"
+        )
+        header = (
+            f"{analysis.period_start:%Y-%m-%d} ~ {end_text} 发薪周期报告"
+            f"（统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
+        )
+    else:
+        header = (
             f"{analysis.period_start:%Y-%m} 预算报告"
             f"（自然月 {analysis.period_start:%Y-%m-%d} ~ {analysis.period_end:%Y-%m-%d}，"
             f"统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
-        ),
-        "",
-    ]
+        )
+    lines = [header, ""]
 
     if analysis.cap is None:
         lines.append("【限额目标】")
@@ -122,25 +131,50 @@ def _render_report(analysis: Analysis) -> str:
         else:
             lines.append("  （没有设上限的科目）")
 
-    lines.extend(["", "【增值目标（自然月）】"])
+    allocation_title = (
+        "【增值目标（按自然月拆行）】"
+        if analysis.mode == "salary"
+        else "【增值目标（自然月）】"
+    )
+    lines.extend(["", allocation_title])
     if analysis.allocations:
-        allocation_rows = [
-            (
-                row.subject,
-                "—" if row.plan is None else _money(row.plan),
-                _money(row.actual),
-                "—" if row.difference is None else _money(row.difference),
-                _money(row.balance),
-                row.status,
+        if analysis.mode == "salary":
+            allocation_rows = [
+                (
+                    row.month,
+                    row.subject,
+                    "—" if row.plan is None else _money(row.plan),
+                    _money(row.actual),
+                    "—" if row.difference is None else _money(row.difference),
+                    _money(row.balance),
+                    row.status,
+                )
+                for row in analysis.allocations
+            ]
+            lines.extend(
+                _table(
+                    ("月份", "用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
+                    allocation_rows,
+                )
             )
-            for row in analysis.allocations
-        ]
-        lines.extend(
-            _table(
-                ("用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
-                allocation_rows,
+        else:
+            allocation_rows = [
+                (
+                    row.subject,
+                    "—" if row.plan is None else _money(row.plan),
+                    _money(row.actual),
+                    "—" if row.difference is None else _money(row.difference),
+                    _money(row.balance),
+                    row.status,
+                )
+                for row in analysis.allocations
+            ]
+            lines.extend(
+                _table(
+                    ("用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
+                    allocation_rows,
+                )
             )
-        )
     else:
         lines.append("  （没有设增值目标的科目）")
 
@@ -165,7 +199,12 @@ def _render_report(analysis: Analysis) -> str:
     ]
     lines.extend(_table(("账户", "金额"), unbudgeted_rows) if unbudgeted_rows else ["  （无）"])
 
-    lines.extend(["", "【本期消费（自然月）】"])
+    expense_title = (
+        "【本期消费（发薪周期）】"
+        if analysis.mode == "salary"
+        else "【本期消费（自然月）】"
+    )
+    lines.extend(["", expense_title])
     expense_rows = [
         (row.subject, _money(row.amount)) for row in analysis.expenses
     ]
@@ -203,8 +242,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
-            "注：当前为里程碑 3b-1，已计算自然月增值目标；"
-            "发薪周期跨月拆行、证券、查询导出和终端界面尚未实现。",
+            "注：当前为里程碑 3b-2，已支持月报和发薪周期报告；"
+            "证券、查询导出和终端界面尚未实现。",
         ]
     )
     return "\n".join(lines) + "\n"
