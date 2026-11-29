@@ -179,19 +179,27 @@ def _render_report(analysis: Analysis) -> str:
         lines.append("  （没有设增值目标的科目）")
 
     lines.extend(["", "【用途汇总】"])
-    purpose_totals: dict[str, Decimal] = defaultdict(Decimal)
+    purpose_totals: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     for row in analysis.balances:
-        purpose_totals[row.subject] += row.amount
+        purpose_totals[(row.currency, row.subject)] += row.amount
     purpose_rows = [
-        (subject, _money(amount)) for subject, amount in sorted(purpose_totals.items())
+        (currency, subject, _money(amount))
+        for (currency, subject), amount in sorted(purpose_totals.items())
     ]
-    lines.extend(_table(("用途", "余额"), purpose_rows) if purpose_rows else ["  （无）"])
+    lines.extend(
+        _table(("币种", "用途", "余额"), purpose_rows) if purpose_rows else ["  （无）"]
+    )
 
     lines.extend(["", "【账户用途分布】"])
     balance_rows = [
-        (row.account, row.subject, _money(row.amount)) for row in analysis.balances
+        (row.account, row.currency, row.subject, _money(row.amount))
+        for row in analysis.balances
     ]
-    lines.extend(_table(("账户", "用途", "余额"), balance_rows) if balance_rows else ["  （无）"])
+    lines.extend(
+        _table(("账户", "币种", "用途", "余额"), balance_rows)
+        if balance_rows
+        else ["  （无）"]
+    )
 
     lines.extend(["", "【流水账户】"])
     flow_books = {
@@ -211,6 +219,7 @@ def _render_report(analysis: Analysis) -> str:
         flow_rows = [
             (
                 account,
+                currency,
                 subject,
                 _money(flow_books.get((account, subject, currency), Decimal("0"))),
                 _money(purchases.get((account, subject, currency), Decimal("0"))),
@@ -219,7 +228,7 @@ def _render_report(analysis: Analysis) -> str:
             for account, subject, currency in flow_keys
         ]
         lines.extend(
-            _table(("账户", "用途", "累计账面", "本期申购", "本期赎回"), flow_rows)
+            _table(("账户", "币种", "用途", "累计账面", "本期申购", "本期赎回"), flow_rows)
         )
         if any(
             flow_books.get(key, Decimal("0")) < 0
@@ -234,6 +243,7 @@ def _render_report(analysis: Analysis) -> str:
         mismatch_rows = [
             (
                 row.date.isoformat(),
+                row.currency,
                 row.from_account,
                 row.to_account,
                 _money(row.amount),
@@ -244,7 +254,7 @@ def _render_report(analysis: Analysis) -> str:
         ]
         lines.extend(
             _table(
-                ("日期", "转出账户", "转入账户", "金额", "转出用途", "转入用途"),
+                ("日期", "币种", "转出账户", "转入账户", "金额", "转出用途", "转入用途"),
                 mismatch_rows,
             )
         )
@@ -253,9 +263,13 @@ def _render_report(analysis: Analysis) -> str:
 
     lines.extend(["", "【预算外】"])
     unbudgeted_rows = [
-        (row.account, _money(row.amount)) for row in analysis.unbudgeted
+        (row.account, row.currency, _money(row.amount)) for row in analysis.unbudgeted
     ]
-    lines.extend(_table(("账户", "金额"), unbudgeted_rows) if unbudgeted_rows else ["  （无）"])
+    lines.extend(
+        _table(("账户", "币种", "金额"), unbudgeted_rows)
+        if unbudgeted_rows
+        else ["  （无）"]
+    )
 
     expense_title = (
         "【本期消费（发薪周期）】"
@@ -264,15 +278,19 @@ def _render_report(analysis: Analysis) -> str:
     )
     lines.extend(["", expense_title])
     expense_rows = [
-        (row.subject, _money(row.amount)) for row in analysis.expenses
+        (row.subject, row.currency, _money(row.amount)) for row in analysis.expenses
     ]
-    lines.extend(_table(("类别", "金额"), expense_rows) if expense_rows else ["  （无）"])
+    lines.extend(
+        _table(("类别", "币种", "金额"), expense_rows) if expense_rows else ["  （无）"]
+    )
 
     lines.extend(["", "【追踪专题】"])
     tracking_rows = [
-        (row.name, _money(row.amount)) for row in analysis.tracking
+        (row.name, row.currency, _money(row.amount)) for row in analysis.tracking
     ]
-    lines.extend(_table(("专题", "净额"), tracking_rows) if tracking_rows else ["  （无）"])
+    lines.extend(
+        _table(("专题", "币种", "净额"), tracking_rows) if tracking_rows else ["  （无）"]
+    )
 
     lines.extend(
         [
@@ -282,10 +300,14 @@ def _render_report(analysis: Analysis) -> str:
             f"  还债：{_money(analysis.debt_repaid)} {config.currency}",
         ]
     )
-    debt_rows = [(row.subject, _money(row.amount)) for row in analysis.debts]
+    debt_rows = [
+        (row.subject, row.currency, _money(row.amount)) for row in analysis.debts
+    ]
     if debt_rows:
         lines.append("  期末责任：")
-        lines.extend("  " + line for line in _table(("负债科目", "余额"), debt_rows))
+        lines.extend(
+            "  " + line for line in _table(("负债科目", "币种", "余额"), debt_rows)
+        )
     else:
         lines.append("  期末责任：（无）")
 
@@ -300,8 +322,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
-            "注：当前为里程碑 3c-2，已支持余额账户与流水账户；"
-            "流水账户申赎不计入 allocation G，证券、查询导出和终端界面尚未实现。",
+            "注：当前为里程碑 3c-6，已支持余额账户、流水账户和原币列示；"
+            "外币不折算、不参与 CNY 目标；证券、查询导出和终端界面尚未实现。",
         ]
     )
     return "\n".join(lines) + "\n"

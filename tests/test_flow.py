@@ -60,6 +60,7 @@ def _write(
     flow_payable: bool = False,
 ) -> Path:
     (tmp_path / "main.bean").write_text(textwrap.dedent(ledger), encoding="utf-8")
+    opening_lines = textwrap.indent(opening, "      ")
     config = CONFIG + f"""
 accounts:
   Assets:Fund:
@@ -70,7 +71,7 @@ accounts:
 opening:
   Assets:Bank:
     CNY:
-      {opening}
+{opening_lines}
 """
     (tmp_path / "config.yml").write_text(new_config(config), encoding="utf-8")
     (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
@@ -158,3 +159,40 @@ def test_balance_cash_insufficient_is_pending(tmp_path: Path) -> None:
 def test_flow_account_cannot_be_payable(tmp_path: Path) -> None:
     with pytest.raises(InputError, match="不能设置 payable"):
         compute(_write(tmp_path, flow_payable=True), "2026-03")
+
+
+def test_multi_purpose_flow_account_is_supported(tmp_path: Path) -> None:
+    ledger = """\
+    option "operating_currency" "CNY"
+    2026-01-01 open Assets:Bank CNY
+    2026-01-01 open Assets:Fund CNY
+    2026-01-01 open Equity:Init CNY
+
+    2026-02-28 * "期初"
+      Assets:Bank 1956.82 CNY
+      Equity:Init -1956.82 CNY
+
+    2026-03-10 * "多用途申购"
+      Assets:Bank -1956.82 CNY
+        fund: "储蓄756.82，额外储蓄1200"
+      Assets:Fund 1956.82 CNY
+        fund: "储蓄756.82，额外储蓄1200"
+    """
+    analysis = compute(
+        _write(
+            tmp_path,
+            ledger=ledger,
+            opening="储蓄: '756.82'\n额外储蓄: '1200'",
+        ),
+        "2026-03",
+    )
+
+    assert analysis.status == "certified"
+    assert {(row.subject, row.amount) for row in analysis.flow_books} == {
+        ("储蓄", Decimal("756.82")),
+        ("额外储蓄", Decimal("1200")),
+    }
+    assert {(event.subject, event.amount) for event in analysis.flow_events} == {
+        ("储蓄", Decimal("756.82")),
+        ("额外储蓄", Decimal("1200")),
+    }

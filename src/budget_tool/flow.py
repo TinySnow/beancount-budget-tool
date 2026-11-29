@@ -1,15 +1,15 @@
 """流水账户（flow）的统一处理接口。
 
 外部（engine/report）只认 `handle_flow_transaction` 的返回结果，不关心
-当前支持哪几种形状、限制条件是什么。K-1 只支持同用途、等额、两腿的
-申购/赎回；以后放宽限制时，只改这个文件内部，外部接口和结果结构不变。
+当前支持哪几种形状、限制条件是什么。以后放宽限制时，只改这个文件内部，
+外部接口和结果结构不变。
 """
 
 from dataclasses import dataclass
 from decimal import Decimal
 
 from .ledger import Transaction
-from .model import FlowBookEvent, Issue, Source
+from .model import FlowBookEvent, Issue, Slice, Source
 from .tags import parse_tag
 
 
@@ -77,12 +77,12 @@ def _kind(config, account: str) -> str:
     return rule.kind if rule is not None else "balance"
 
 
-def _explicit_subject(
+def _parse_explicit(
     transaction: Transaction,
     raw: object,
     field: str,
     total: Decimal,
-) -> tuple[str | None, Issue | None]:
+) -> tuple[tuple[Slice, ...] | None, Issue | None]:
     """解析显式标签；区分“没写”和“写了但不合法”。"""
 
     if raw is None:
@@ -94,16 +94,26 @@ def _explicit_subject(
             transaction,
             "FLOW_TAG_INVALID",
             f"{field} 标签不合法：{exc}",
-            f'改成单一名目，例如 `{field}: "投资"`',
+            f'改成 `{field}: "名称 金额，名称 金额"` 或单一名目',
         )
-    if len(slices) != 1 or slices[0].name == "-":
+    if any(item.name == "-" for item in slices):
         return None, _issue(
             transaction,
-            "FLOW_MULTI_PURPOSE_UNSUPPORTED",
-            "流水账户当前只支持单用途",
-            "K-1 只支持一个用途；多用途等 K-2",
+            "FLOW_BOUNDARY_UNSUPPORTED",
+            "流水账户暂不支持预算外边界",
+            "先只处理有用途的申赎",
         )
-    return slices[0].name, None
+    return slices, None
+
+
+def _default_slice(name: str | None, total: Decimal) -> tuple[Slice, ...]:
+    if name is None:
+        return ()
+    return (Slice(name, abs(total)),)
+
+
+def _vector(slices: tuple[Slice, ...]) -> tuple[tuple[str, Decimal], ...]:
+    return tuple(sorted((item.name, item.amount) for item in slices))
 
 
 def handle_flow_transaction(
@@ -132,7 +142,7 @@ def handle_flow_transaction(
                     transaction,
                     "FLOW_SHAPE_UNSUPPORTED",
                     "流水账户当前只支持一笔余额账户 + 一笔流水账户",
-                    "把收益、费用或其他分录拆开，等 K-2 支持",
+                    "把收益、费用或其他分录拆开",
                 ),
             ),
         )
@@ -159,7 +169,7 @@ def handle_flow_transaction(
                     transaction,
                     "FLOW_SHAPE_UNSUPPORTED",
                     "流水账户当前只支持无成本、无价格、与余额账户的两腿申赎",
-                    "带收益/费用/成本的申赎等 K-2 支持",
+                    "带收益/费用/成本的申赎等以后支持",
                 ),
             ),
         )
@@ -170,8 +180,8 @@ def handle_flow_transaction(
                 _issue(
                     transaction,
                     "FLOW_CURRENCY_UNSUPPORTED",
-                    "流水账户当前只支持报告币种",
-                    "先只处理报告币种的申赎",
+                    "流水账户当前只支持同一币种",
+                    "先只处理同币种的申赎",
                 ),
             ),
         )
@@ -183,13 +193,25 @@ def handle_flow_transaction(
                     transaction,
                     "FLOW_AMOUNT_MISMATCH",
                     "流水账户和余额账户的金额不相等",
-                    "K-1 只支持等额申购/赎回；收益和费用等 K-2 支持",
+                    "当前只支持等额申购/赎回；收益和费用等以后支持",
+                ),
+            ),
+        )
+    if (other.number > 0) == (flow_posting.number > 0):
+        return FlowOutcome(
+            handled=True,
+            issues=(
+                _issue(
+                    transaction,
+                    "FLOW_SHAPE_UNSUPPORTED",
+                    "申赎两腿方向相同",
+                    "一笔应为余额账户转出/转入，另一笔方向相反",
                 ),
             ),
         )
 
-    rule = config.accounts.get(flow_posting.account)
-    flow_subject, flow_error = _explicit_subject(
+    flow_rule = config.accounts.get(flow_posting.account)
+    flow_slices, flow_error = _parse_explicit(
         transaction,
         flow_posting.meta.get("fund"),
         "fund",
@@ -197,9 +219,12 @@ def handle_flow_transaction(
     )
     if flow_error is not None:
         return FlowOutcome(handled=True, issues=(flow_error,))
-    if flow_subject is None:
-        flow_subject = rule.fund if rule is not None else None
-    if flow_subject is None:
+    if flow_slices is None:
+        flow_slices = _default_slice(
+            flow_rule.fund if flow_rule is not None else None,
+            flow_posting.number,
+        )
+    if not flow_slices:
         return FlowOutcome(
             handled=True,
             issues=(
@@ -212,21 +237,24 @@ def handle_flow_transaction(
             ),
         )
 
-    raw_h = other.meta.get("fund")
-    h_subject, h_error = _explicit_subject(
-        transaction, raw_h, "fund", abs(other.number)
+    h_slices, h_error = _parse_explicit(
+        transaction,
+        other.meta.get("fund"),
+        "fund",
+        abs(other.number),
     )
     if h_error is not None:
         return FlowOutcome(handled=True, issues=(h_error,))
-    if h_subject is None:
+    if h_slices is None:
         account_rule = config.accounts.get(other.account)
-        if account_rule is None:
-            h_subject = None
-        elif other.number < 0:
-            h_subject = account_rule.fund or account_rule.debs
-        else:
-            h_subject = account_rule.fund or account_rule.dibs
-    if h_subject is None:
+        default_name = None
+        if account_rule is not None:
+            if other.number < 0:
+                default_name = account_rule.fund or account_rule.debs
+            else:
+                default_name = account_rule.fund or account_rule.dibs
+        h_slices = _default_slice(default_name, other.number)
+    if not h_slices:
         return FlowOutcome(
             handled=True,
             issues=(
@@ -239,57 +267,136 @@ def handle_flow_transaction(
             ),
         )
 
-    if other.number < 0:
-        current = balances.get((other.account, h_subject, other.currency), Decimal("0"))
-        if current + other.number < 0:
-            return FlowOutcome(
-                handled=True,
-                issues=(
-                    _issue(
-                        transaction,
-                        "VOLUNTARY_NEGATIVE",
-                        f"申购后 `{h_subject}` 余额会变成负数",
-                        f"从 `{h_subject}` 少买一点，或先补足这个用途",
-                    ),
-                ),
-            )
-        kind = "purchase"
-    else:
-        kind = "redemption"
+    purchase = flow_posting.number > 0
+    kind = "purchase" if purchase else "redemption"
+    h_by_name = {item.name: item.amount for item in h_slices}
+    balance_deltas: list[BalanceDelta] = []
+    book_deltas: list[BookDelta] = []
+    adjustments: list[AllocationAdjustment] = []
+    events: list[FlowBookEvent] = []
 
-    amount = abs(flow_posting.number)
-    if h_subject == flow_subject:
-        adjustments = (
-            AllocationAdjustment(h_subject, other.currency, -other.number),
+    if _vector(h_slices) == _vector(flow_slices):
+        for flow_slice in flow_slices:
+            amount = flow_slice.amount
+            h_amount = h_by_name[flow_slice.name]
+            if h_amount != amount:
+                return FlowOutcome(
+                    handled=True,
+                    issues=(
+                        _issue(
+                            transaction,
+                            "FLOW_AMOUNT_MISMATCH",
+                            "同一用途两腿的金额不一致",
+                            "检查两侧的 fund 金额",
+                        ),
+                    ),
+                )
+            h_signed = -amount if purchase else amount
+            if h_signed < 0:
+                current = balances.get(
+                    (other.account, flow_slice.name, other.currency), Decimal("0")
+                )
+                if current + h_signed < 0:
+                    return FlowOutcome(
+                        handled=True,
+                        issues=(
+                            _issue(
+                                transaction,
+                                "VOLUNTARY_NEGATIVE",
+                                f"申购后 `{flow_slice.name}` 余额会变成负数",
+                                f"从 `{flow_slice.name}` 少买一点，或先补足这个用途",
+                            ),
+                        ),
+                    )
+            balance_deltas.append(
+                BalanceDelta(other.account, flow_slice.name, other.currency, h_signed)
+            )
+            book_deltas.append(
+                BookDelta(
+                    flow_posting.account,
+                    flow_slice.name,
+                    flow_posting.currency,
+                    amount if purchase else -amount,
+                )
+            )
+            adjustments.append(
+                AllocationAdjustment(flow_slice.name, other.currency, -h_signed)
+            )
+            events.append(
+                FlowBookEvent(
+                    date=transaction.date,
+                    account=flow_posting.account,
+                    subject=flow_slice.name,
+                    currency=flow_posting.currency,
+                    kind=kind,
+                    amount=amount,
+                )
+            )
+    elif len(h_slices) == 1 and len(flow_slices) == 1:
+        h_slice = h_slices[0]
+        flow_slice = flow_slices[0]
+        h_signed = -flow_slice.amount if purchase else flow_slice.amount
+        if h_signed < 0:
+            current = balances.get(
+                (other.account, h_slice.name, other.currency), Decimal("0")
+            )
+            if current + h_signed < 0:
+                return FlowOutcome(
+                    handled=True,
+                    issues=(
+                        _issue(
+                            transaction,
+                            "VOLUNTARY_NEGATIVE",
+                            f"申购后 `{h_slice.name}` 余额会变成负数",
+                            f"从 `{h_slice.name}` 少买一点，或先补足这个用途",
+                        ),
+                    ),
+                )
+        balance_deltas.append(
+            BalanceDelta(other.account, h_slice.name, other.currency, h_signed)
         )
-    else:
-        adjustments = (
-            AllocationAdjustment(
-                flow_subject, flow_posting.currency, flow_posting.number
-            ),
-        )
-    return FlowOutcome(
-        handled=True,
-        balance_deltas=(
-            BalanceDelta(other.account, h_subject, other.currency, other.number),
-        ),
-        book_deltas=(
+        book_deltas.append(
             BookDelta(
                 flow_posting.account,
-                flow_subject,
+                flow_slice.name,
+                flow_posting.currency,
+                flow_slice.amount if purchase else -flow_slice.amount,
+            )
+        )
+        adjustments.append(
+            AllocationAdjustment(
+                flow_slice.name,
                 flow_posting.currency,
                 flow_posting.number,
-            ),
-        ),
-        adjustments=adjustments,
-        events=(
+            )
+        )
+        events.append(
             FlowBookEvent(
                 date=transaction.date,
                 account=flow_posting.account,
-                subject=flow_subject,
+                subject=flow_slice.name,
                 currency=flow_posting.currency,
                 kind=kind,
-                amount=amount,
+                amount=flow_slice.amount,
+            )
+        )
+    else:
+        return FlowOutcome(
+            handled=True,
+            issues=(
+                _issue(
+                    transaction,
+                    "FLOW_MULTI_PURPOSE_UNSUPPORTED",
+                    "流水账户两侧用途分布不一致",
+                    "多用途申赎时两边写成完全相同的用途和金额",
+                ),
             ),
-        ),
+        )
+
+    return FlowOutcome(
+        handled=True,
+        balance_deltas=tuple(balance_deltas),
+        book_deltas=tuple(book_deltas),
+        adjustments=tuple(adjustments),
+        events=tuple(events),
     )

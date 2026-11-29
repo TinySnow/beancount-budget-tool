@@ -15,12 +15,18 @@ from .model import Issue, Source
 
 @dataclass(frozen=True)
 class Posting:
-    """一条分录。`number/currency` 是成本或价格折算后的记账金额。"""
+    """一条分录。
+
+    `number/currency` 是原币数量；`weight_number/weight_currency` 是
+    成本或价格折算后的记账金额。CNY 普通分录两者相同。
+    """
 
     account: str
     root: str
     number: Decimal
     currency: str
+    weight_number: Decimal
+    weight_currency: str
     has_cost: bool
     source: Source
     meta: dict
@@ -96,10 +102,10 @@ def load_ledger(
                     if posting.cost is not None:
                         opening_costed.add(posting.account)
                         continue
-                    weight = convert.get_weight(posting)
-                    if weight.currency != currency:
-                        opening_foreign.add(f"{posting.account} {weight.currency}")
-                    opening_actual[(posting.account, weight.currency)] += weight.number
+                    units = posting.units
+                    if units.currency != currency:
+                        opening_foreign.add(f"{posting.account} {units.currency}")
+                    opening_actual[(posting.account, units.currency)] += units.number
                 elif posting.account.startswith("Liabilities:") and posting.units.number != 0:
                     opening_liability.add(posting.account)
             continue
@@ -108,13 +114,16 @@ def load_ledger(
 
         postings = []
         for posting in entry.postings:
+            units = posting.units
             weight = convert.get_weight(posting)
             postings.append(
                 Posting(
                     account=posting.account,
                     root=posting.account.split(":")[0],
-                    number=weight.number,
-                    currency=weight.currency,
+                    number=units.number,
+                    currency=units.currency,
+                    weight_number=weight.number,
+                    weight_currency=weight.currency,
                     has_cost=posting.cost is not None,
                     source=_source(posting.meta),
                     meta=dict(posting.meta or {}),

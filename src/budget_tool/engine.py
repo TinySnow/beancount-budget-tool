@@ -122,12 +122,6 @@ def _parse_legs(transaction: Transaction, currency: str) -> list[_Leg]:
                 "里程碑 2 暂不支持带成本或价格的证券分录",
                 "先选一个没有证券交易的月份，等里程碑 4 支持证券",
             )
-        if posting.currency != currency:
-            raise RuleError(
-                "FOREIGN_UNSUPPORTED",
-                "里程碑 2 暂不支持非报告币种",
-                f"这笔分录是 {posting.currency}，先改成 {currency} 或等外币支持",
-            )
         if posting.root == "Equity":
             raise RuleError(
                 "EQUITY_UNSUPPORTED",
@@ -404,12 +398,14 @@ def _apply_debt(
                     for (subject, currency), value in debts.items()
                     if currency == liability.currency and value > 0
                 ]
-                hint = "、".join(sorted(available)) if available else "该账户当前没有未还负债"
-                raise RuleError(
-                    "DEBT_OVERPAID",
-                    f"还款后 `{item.name}` 责任余额会变成 {new_balance}",
-                    f"把这笔还款的 budget 改成原来借款的负债科目（当前有余额：{hint}）",
-                )
+                if available:
+                    hint = "、".join(sorted(available))
+                    raise RuleError(
+                        "DEBT_OVERPAID",
+                        f"还款后 `{item.name}` 责任余额会变成 {new_balance}",
+                        f"把这笔还款的 budget 改成原来借款的负债科目（当前有余额：{hint}）",
+                    )
+                # 没有其他未还负债时，负数负债按“溢缴款/预付”如实记录。
             debts[(item.name, liability.currency)] = new_balance
             if delta > 0:
                 debt_totals["borrowed"] += delta
@@ -481,12 +477,14 @@ def _apply_income_liability(
                     for (subject, currency), value in debts.items()
                     if currency == liability.currency and value > 0
                 ]
-                hint = "、".join(sorted(available)) if available else "该账户当前没有未还负债"
-                raise RuleError(
-                    "DEBT_OVERPAID",
-                    f"还款后 `{item.name}` 责任余额会变成 {new_balance}",
-                    f"把这笔还款的 budget 改成原来借款的负债科目（当前有余额：{hint}）",
-                )
+                if available:
+                    hint = "、".join(sorted(available))
+                    raise RuleError(
+                        "DEBT_OVERPAID",
+                        f"还款后 `{item.name}` 责任余额会变成 {new_balance}",
+                        f"把这笔还款的 budget 改成原来借款的负债科目（当前有余额：{hint}）",
+                    )
+                # 没有其他未还负债时，负数负债按“溢缴款/预付”如实记录。
             debts[(item.name, liability.currency)] = new_balance
 
     return default_income
@@ -524,7 +522,20 @@ def _apply_transfer(
     unbudgeted: dict[tuple[str, str], Decimal],
     transaction: Transaction,
     mismatches: list[TransferMismatch],
+    allocation_events: list[tuple[date, str, str, Decimal]],
+    report_currency: str,
 ) -> None:
+    currencies = {leg.currency for leg in legs}
+    if len(currencies) > 1:
+        _apply_fx_swap(
+            legs,
+            balances,
+            actual,
+            transaction,
+            allocation_events,
+            report_currency,
+        )
+        return
     if sum((leg.number for leg in legs), Decimal("0")) != 0:
         raise RuleError(
             "TRANSFER_NOT_ZERO",
@@ -636,6 +647,70 @@ def _apply_transfer(
     actual[(recipient.account, recipient.currency)] += recipient.number
 
 
+def _apply_fx_swap(
+    legs: list[_Leg],
+    balances: dict[tuple[str, str, str], Decimal],
+    actual: dict[tuple[str, str], Decimal],
+    transaction: Transaction,
+    allocation_events: list[tuple[date, str, str, Decimal]],
+    report_currency: str,
+) -> None:
+    """同用途的跨币种换汇：不是消费/收入，不产生 allocation G。"""
+
+    if len(legs) != 2:
+        raise RuleError(
+            "FX_SHAPE_UNSUPPORTED",
+            "换汇暂时只支持两腿资产交换",
+            "把换汇拆成一笔换入、一笔换出",
+        )
+    negatives = [leg for leg in legs if leg.number < 0]
+    positives = [leg for leg in legs if leg.number > 0]
+    if len(negatives) != 1 or len(positives) != 1:
+        raise RuleError(
+            "FX_SHAPE_UNSUPPORTED",
+            "换汇必须一腿换出、一腿换入",
+            "检查两腿金额方向",
+        )
+
+    subjects: set[str] = set()
+    for leg in legs:
+        slices = leg.explicit or _infer_full(
+            leg.account, leg.currency, leg.number, balances
+        )
+        if len(slices) != 1:
+            raise RuleError(
+                "FX_PURPOSE_UNSUPPORTED",
+                "换汇暂时只支持单一用途",
+                "把两腿都写成一个 fund，或多笔拆开",
+            )
+        subjects.add(slices[0].name)
+    if len(subjects) != 1:
+        raise RuleError(
+            "FX_PURPOSE_MISMATCH",
+            "换汇两腿的用途不一致",
+            "两边写成同一个用途；如果确实要改用途，先换汇再显式划拨",
+        )
+    subject = next(iter(subjects))
+
+    for leg in legs:
+        if leg.number < 0:
+            current = balances.get((leg.account, subject, leg.currency), Decimal("0"))
+            if current + leg.number < 0:
+                raise RuleError(
+                    "VOLUNTARY_NEGATIVE",
+                    f"换汇后 `{subject}` 余额会变成负数",
+                    f"先补足 {leg.currency} 的 `{subject}`",
+                )
+        _add(balances, leg.account, subject, leg.currency, leg.number)
+        actual[(leg.account, leg.currency)] += leg.number
+
+    for leg in legs:
+        if leg.currency == report_currency:
+            allocation_events.append(
+                (transaction.date, subject, leg.currency, -leg.number)
+            )
+
+
 def _apply(
     transaction: Transaction,
     config,
@@ -648,6 +723,7 @@ def _apply(
     debt_totals: dict[str, Decimal],
     events: list[FlowEvent],
     mismatches: list[TransferMismatch],
+    allocation_events: list[tuple[date, str, str, Decimal]],
 ) -> tuple[Decimal, Decimal]:
     for key in ("fund", "budget", "tracking"):
         if key in transaction.meta:
@@ -725,7 +801,16 @@ def _apply(
             )
         return Decimal("0"), expense_default
     if roots == {"Assets"}:
-        _apply_transfer(legs, balances, actual, unbudgeted, transaction, mismatches)
+        _apply_transfer(
+            legs,
+            balances,
+            actual,
+            unbudgeted,
+            transaction,
+            mismatches,
+            allocation_events,
+            config.currency,
+        )
         return Decimal("0"), Decimal("0")
     if roots in ({"Expenses", "Liabilities"}, {"Assets", "Expenses", "Liabilities"}):
         expense_default = _apply_card_purchase(
@@ -1239,6 +1324,7 @@ def compute(
                 debt_totals,
                 events,
                 mismatches,
+                allocation_events,
             )
         except RuleError as error:
             issues.append(_issue(transaction, error))
@@ -1322,13 +1408,17 @@ def compute(
         elif event.kind == "tracking":
             month_tracking[(event.subject, event.currency)] += event.amount
         elif event.kind == "income_default":
-            month_income_default += event.amount
+            if event.currency == config.currency:
+                month_income_default += event.amount
         elif event.kind == "expense_default":
-            month_expense_default += event.amount
+            if event.currency == config.currency:
+                month_expense_default += event.amount
         elif event.kind == "debt_borrowed":
-            month_borrowed += event.amount
+            if event.currency == config.currency:
+                month_borrowed += event.amount
         elif event.kind == "debt_repaid":
-            month_repaid += event.amount
+            if event.currency == config.currency:
+                month_repaid += event.amount
 
     expense_rows = tuple(
         ExpenseRow(subject=subject, currency=currency, amount=amount)
