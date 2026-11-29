@@ -2,7 +2,7 @@
 
 从 Beancount 账本核对预算用途、消费类别和可花金额，并生成预算报告。
 
-当前阶段：**里程碑 4c（证券完整化）**。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分；查询导出、终端界面还没做。现金流量表等以后再说。
+当前阶段：**里程碑 4d（TUI / 待审）**。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分，以及只读 TUI 和账本热更新；查询导出还没做。现金流量表等以后再说。
 
 ## 三份输入
 
@@ -12,7 +12,7 @@
 
 程序不保存审批状态、数据库、中间账本，也不生成需要用户维护的中间文件。除用户显式要求的导出外，不写文件。
 
-## 当前实现（里程碑 4c）
+## 当前实现（里程碑 4d）
 
 支持：
 
@@ -39,16 +39,19 @@
 - 逐月对账推进到 2025-09；
 - 证券买入/持有：`kind: securities`、成本、数量、手续费、按成本持仓表；
 - 证券卖出：多批次成本、已实现盈亏、卖出所得按 fund 切片；
-- 逆回购到期、份额拆分；银证转账复用普通资产转移。
+- 逆回购到期、份额拆分；银证转账复用普通资产转移；
+- `budget-tool tui`：月报、待审清单、账本/配置热更新；
+- `budget-tool issues`：直接输出待审文件和行号。
 
-还没做：2023-07 初始化、查询导出、终端界面。
+还没做：2023-07 初始化、查询导出。
 
 ```bash
 python3.14 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/budget-tool report --config examples/example_01/config.yml --month 2026-10
 .venv/bin/budget-tool report --config real/config.yml --cycle 2023-08-14
-.venv/bin/budget-tool opening-template --config /path/to/config.yml
+.venv/bin/budget-tool issues --config real/config.yml --month 2025-12
+.venv/bin/budget-tool tui --config real/config.yml --month 2025-11
 .venv/bin/pytest -q
 ```
 

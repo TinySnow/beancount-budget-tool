@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "beancount==3.2.3",
     "PyYAML>=6,<7",
+    "textual>=8,<9",
 ]
 
 [project.optional-dependencies]
