@@ -1,0 +1,87 @@
+"""M4a：证券买入与按成本持仓。"""
+
+import textwrap
+from decimal import Decimal
+from pathlib import Path
+
+from budget_tool.engine import compute
+from budget_tool.report import render
+
+CONFIG = """\
+ledger:
+  path: main.bean
+  cutover: '2026-03-01'
+  accounts:
+    Assets:Sec:
+      kind: securities
+      fund: 投资
+    Assets:Cash:
+      kind: balance
+      fund: 投资
+  opening:
+    Assets:Cash:
+      CNY:
+        投资: '1000'
+
+budgets: budget.yml
+
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+
+cycle:
+  mode: month
+
+report:
+  currency: CNY
+"""
+
+BUDGET = """\
+periods:
+  '2026-03': {}
+"""
+
+
+def test_security_buy_is_held_at_cost(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Cash CNY
+            2026-01-01 open Assets:Sec SEC_159915
+            2026-01-01 open Equity:Init CNY
+            2026-01-01 open Expenses:Fee CNY
+
+            2026-02-28 * "期初"
+              Assets:Cash 1000 CNY
+              Equity:Init -1000 CNY
+
+            2026-03-10 * "证券买入"
+              Assets:Sec 100 SEC_159915 {3.00 CNY}
+                fund: "投资"
+              Assets:Cash -300.10 CNY
+                fund: "投资"
+              Expenses:Fee 0.10 CNY
+                budget: "投资费用"
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(CONFIG, encoding="utf-8")
+    (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
+
+    analysis = compute(tmp_path / "config.yml", "2026-03")
+
+    assert analysis.status == "certified"
+    assert [(row.symbol, row.fund, row.quantity, row.cost) for row in analysis.securities] == [
+        ("SEC_159915", "投资", Decimal("100"), Decimal("300.00"))
+    ]
+    balances = {
+        (row.account, row.subject, row.currency): row.amount
+        for row in analysis.balances
+    }
+    assert balances[("Assets:Cash", "投资", "CNY")] == Decimal("699.90")
+    text = render(analysis)
+    assert "【证券持仓（按成本）】" in text
+    assert "SEC_159915" in text

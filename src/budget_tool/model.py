@@ -133,6 +133,19 @@ class UnbudgetedRow:
 
 
 @dataclass(frozen=True)
+class SecurityHoldingRow:
+    """证券持仓，按成本列示，不做市值估值。"""
+
+    account: str
+    symbol: str
+    fund: str
+    currency: str
+    quantity: Decimal
+    cost: Decimal
+    cost_unit: Decimal
+
+
+@dataclass(frozen=True)
 class TransferMismatch:
     """跨账户资产转移两侧用途分布不一致的记录。"""
 
@@ -252,6 +265,7 @@ class Analysis:
     flow_books: tuple[FlowBookRow, ...]
     flow_events: tuple[FlowBookEvent, ...]
     transfer_mismatches: tuple[TransferMismatch, ...]
+    securities: tuple[SecurityHoldingRow, ...]
     cap: CapInfo | None
     limits: tuple[LimitRow, ...]
     allocations: tuple[AllocationRow, ...]

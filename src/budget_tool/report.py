@@ -201,6 +201,29 @@ def _render_report(analysis: Analysis) -> str:
         else ["  （无）"]
     )
 
+    lines.extend(["", "【证券持仓（按成本）】"])
+    if analysis.securities:
+        security_rows = [
+            (
+                row.account,
+                row.symbol,
+                row.fund,
+                _money(row.quantity),
+                _money(row.cost),
+                _money(row.cost_unit),
+            )
+            for row in analysis.securities
+        ]
+        lines.extend(
+            _table(
+                ("账户", "代码", "用途", "数量", "成本", "成本单价"),
+                security_rows,
+            )
+        )
+        lines.append("  注：证券按成本列示，不做市值估值。")
+    else:
+        lines.append("  （无）")
+
     lines.extend(["", "【流水账户】"])
     flow_books = {
         (row.account, row.subject, row.currency): row.amount

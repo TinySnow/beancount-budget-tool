@@ -28,6 +28,11 @@ class Posting:
     weight_number: Decimal
     weight_currency: str
     has_cost: bool
+    cost_number: Decimal | None
+    cost_currency: str | None
+    cost_date: date | None
+    price_number: Decimal | None
+    price_currency: str | None
     source: Source
     meta: dict
 
@@ -116,6 +121,8 @@ def load_ledger(
         for posting in entry.postings:
             units = posting.units
             weight = convert.get_weight(posting)
+            cost = posting.cost
+            price = posting.price
             postings.append(
                 Posting(
                     account=posting.account,
@@ -124,7 +131,12 @@ def load_ledger(
                     currency=units.currency,
                     weight_number=weight.number,
                     weight_currency=weight.currency,
-                    has_cost=posting.cost is not None,
+                    has_cost=cost is not None,
+                    cost_number=cost.number if cost is not None else None,
+                    cost_currency=cost.currency if cost is not None else None,
+                    cost_date=cost.date if cost is not None else None,
+                    price_number=price.number if price is not None else None,
+                    price_currency=price.currency if price is not None else None,
                     source=_source(posting.meta),
                     meta=dict(posting.meta or {}),
                 )

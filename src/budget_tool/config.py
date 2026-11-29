@@ -76,15 +76,17 @@ def _parse_accounts(ledger: dict, path: Path) -> dict[str, AccountRule]:
         dibs = _optional_text(raw, "dibs", None, path)
         debs = _optional_text(raw, "debs", None, path)
         kind = raw.get("kind", "balance")
-        if kind not in {"balance", "flow"}:
-            raise InputError(f"账户 `{account}` 的 kind 只能是 balance 或 flow", str(path))
+        if kind not in {"balance", "flow", "securities"}:
+            raise InputError(
+                f"账户 `{account}` 的 kind 只能是 balance、flow 或 securities", str(path)
+            )
         payable = raw.get("payable", kind == "balance")
         if not isinstance(payable, bool):
             raise InputError(f"账户 `{account}` 的 payable 必须是布尔值", str(path))
-        if kind == "flow" and payable:
-            raise InputError(f"流水账户 `{account}` 不能设置 payable: true", str(path))
-        if kind == "flow" and (dibs or debs):
-            raise InputError(f"流水账户 `{account}` 不能配置 dibs/debs", str(path))
+        if kind in {"flow", "securities"} and payable:
+            raise InputError(f"账户 `{account}` 不能设置 payable: true", str(path))
+        if kind in {"flow", "securities"} and (dibs or debs):
+            raise InputError(f"账户 `{account}` 不能配置 dibs/debs", str(path))
         if fund and (dibs or debs):
             raise InputError(
                 f"账户 `{account}` 不要同时配置 fund 和 dibs/debs", str(path)
@@ -206,8 +208,8 @@ def load_config(path: Path) -> Config:
     opening = _parse_opening(ledger_data, path)
     for account in opening:
         rule = accounts.get(account)
-        if rule is not None and rule.kind == "flow":
-            raise InputError(f"流水账户 `{account}` 不能填写期初", str(path))
+        if rule is not None and rule.kind in {"flow", "securities"}:
+            raise InputError(f"账户 `{account}` 暂不支持填写期初", str(path))
 
     debug = data.get("debug", False)
     if not isinstance(debug, bool):
