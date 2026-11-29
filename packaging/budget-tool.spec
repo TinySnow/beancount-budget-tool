@@ -2,7 +2,6 @@
 
 from pathlib import Path
 import os
-import sys
 
 from PyInstaller.utils.hooks import (
     collect_data_files,
@@ -40,9 +39,4 @@ exe = EXE(
     name="budget-tool",
     console=True,
     upx=False,
-    runtime_tmpdir=(
-        r"%LOCALAPPDATA%\BudgetTool\Runtime"
-        if sys.platform == "win32"
-        else None
-    ),
 )
