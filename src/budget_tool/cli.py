@@ -1,12 +1,14 @@
 """命令行入口。里程碑 1 只有 `report` 一个子命令。"""
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 from .audit import certified_text, pending_text
 from .engine import compute
 from .errors import InputError
+from .export import analysis_to_dict
 from .opening import render_opening_template
 from .report import render
 
@@ -30,6 +32,18 @@ def build_parser() -> argparse.ArgumentParser:
     issues_period.add_argument("--month", help="月份，格式 YYYY-MM；默认当前月")
     issues_period.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
 
+    compare = subparsers.add_parser("compare", help="把新工具和 v6 的月度 JSON 做对比")
+    compare.add_argument("--config", required=True, type=Path, help="config.yml 路径")
+    compare.add_argument("--v6-dir", required=True, type=Path, help="v6 JSON 目录，文件名 YYYY-MM.json")
+    compare.add_argument("--from", dest="from_month", required=True, help="起始月份 YYYY-MM")
+    compare.add_argument("--to", dest="to_month", required=True, help="结束月份 YYYY-MM")
+
+    export = subparsers.add_parser("export", help="导出月报或发薪周期报告的 JSON")
+    export.add_argument("--config", required=True, type=Path, help="config.yml 路径")
+    export_period = export.add_mutually_exclusive_group(required=True)
+    export_period.add_argument("--month", help="月报月份，格式 YYYY-MM")
+    export_period.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
+
     tui = subparsers.add_parser("tui", help="打开只读终端界面；账本变化会自动重算")
     tui.add_argument("--config", required=True, type=Path, help="config.yml 路径")
     tui.add_argument("--month", help="初始月份，格式 YYYY-MM；默认当前月")
@@ -42,6 +56,37 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "opening-template":
             print(render_opening_template(args.config), end="")
             return 0
+        if args.command == "compare":
+            from .compare import compare_month
+            from .tui import month_shift
+
+            month = args.from_month
+            results = []
+            while month <= args.to_month:
+                path = args.v6_dir / f"{month}.json"
+                if not path.exists():
+                    results.append({"month": month, "status": "missing-v6", "diffs": []})
+                else:
+                    results.append(compare_month(args.config, month, path))
+                month = month_shift(month, 1)
+            failed = False
+            for result in results:
+                status = result["status"]
+                if status != "ok":
+                    failed = True
+                print(f"{result['month']}  {status}")
+                for diff in result["diffs"][:20]:
+                    print(
+                        f"  {diff['section']}: {diff['key']}  "
+                        f"new={diff['new']} v6={diff['v6']}"
+                    )
+                if len(result["diffs"]) > 20:
+                    print(f"  ... 还有 {len(result['diffs']) - 20} 条差异")
+            return 0 if not failed else 1
+        if args.command == "export":
+            analysis = compute(args.config, args.month, args.cycle)
+            print(json.dumps(analysis_to_dict(analysis), ensure_ascii=False, indent=2))
+            return 0 if analysis.status == "certified" else 1
         if args.command == "tui":
             from .tui import current_month, run_tui
 
@@ -52,7 +97,9 @@ def main(argv: list[str] | None = None) -> int:
                 from .tui import current_month
 
                 args.month = current_month()
-            analysis = compute(args.config, args.month, args.cycle)
+            analysis = compute(
+                args.config, args.month, args.cycle, collect_all=True
+            )
             print(
                 pending_text(analysis)
                 if analysis.status == "pending"

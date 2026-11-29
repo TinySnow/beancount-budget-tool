@@ -134,15 +134,15 @@ def handle_flow_transaction(
     if not any(posting.number != 0 for posting in transaction.postings):
         return FlowOutcome(handled=True)
 
-    if len(transaction.postings) != 2:
+    if len(transaction.postings) not in {2, 3}:
         return FlowOutcome(
             handled=True,
             issues=(
                 _issue(
                     transaction,
                     "FLOW_SHAPE_UNSUPPORTED",
-                    "流水账户当前只支持一笔余额账户 + 一笔流水账户",
-                    "把收益、费用或其他分录拆开",
+                    "流水账户当前只支持流水腿 + 余额腿，最多再加一笔收益/费用",
+                    "把多余分录拆开",
                 ),
             ),
         )
@@ -160,8 +160,34 @@ def handle_flow_transaction(
         )
 
     flow_posting = flow_postings[0]
-    other = next(posting for posting in transaction.postings if posting is not flow_posting)
-    if other.root != "Assets" or other.has_cost or flow_posting.has_cost:
+    non_flow = [
+        posting for posting in transaction.postings if posting is not flow_posting
+    ]
+    cash_postings = [
+        posting for posting in non_flow if posting.root == "Assets"
+    ]
+    extra_postings = [
+        posting for posting in non_flow if posting.root in {"Income", "Expenses"}
+    ]
+    if (
+        len(cash_postings) != 1
+        or len(extra_postings) > 1
+        or any(posting.root not in {"Assets", "Income", "Expenses"} for posting in non_flow)
+    ):
+        return FlowOutcome(
+            handled=True,
+            issues=(
+                _issue(
+                    transaction,
+                    "FLOW_SHAPE_UNSUPPORTED",
+                    "流水账户当前只支持流水腿 + 余额腿，最多再加一笔收益/费用",
+                    "把多余分录拆开",
+                ),
+            ),
+        )
+    other = cash_postings[0]
+    extra = extra_postings[0] if extra_postings else None
+    if other.has_cost or flow_posting.has_cost or (extra is not None and extra.has_cost):
         return FlowOutcome(
             handled=True,
             issues=(
@@ -185,7 +211,19 @@ def handle_flow_transaction(
                 ),
             ),
         )
-    if abs(other.number) != abs(flow_posting.number):
+    if sum((posting.number for posting in transaction.postings), Decimal("0")) != 0:
+        return FlowOutcome(
+            handled=True,
+            issues=(
+                _issue(
+                    transaction,
+                    "FLOW_AMOUNT_MISMATCH",
+                    "流水账户交易分录合计不为零",
+                    "检查流水腿、现金腿和收益/费用腿的金额",
+                ),
+            ),
+        )
+    if extra is None and abs(other.number) != abs(flow_posting.number):
         return FlowOutcome(
             handled=True,
             issues=(
@@ -193,7 +231,7 @@ def handle_flow_transaction(
                     transaction,
                     "FLOW_AMOUNT_MISMATCH",
                     "流水账户和余额账户的金额不相等",
-                    "当前只支持等额申购/赎回；收益和费用等以后支持",
+                    "当前只支持等额申购/赎回",
                 ),
             ),
         )
@@ -269,13 +307,25 @@ def handle_flow_transaction(
 
     purchase = flow_posting.number > 0
     kind = "purchase" if purchase else "redemption"
+    if extra is not None and (len(h_slices) != 1 or len(flow_slices) != 1):
+        return FlowOutcome(
+            handled=True,
+            issues=(
+                _issue(
+                    transaction,
+                    "FLOW_MULTI_PURPOSE_UNSUPPORTED",
+                    "带收益/费用的流水申赎暂不支持多用途",
+                    "把收益/费用和多用途拆开，或先只处理单一用途",
+                ),
+            ),
+        )
     h_by_name = {item.name: item.amount for item in h_slices}
     balance_deltas: list[BalanceDelta] = []
     book_deltas: list[BookDelta] = []
     adjustments: list[AllocationAdjustment] = []
     events: list[FlowBookEvent] = []
 
-    if _vector(h_slices) == _vector(flow_slices):
+    if _vector(h_slices) == _vector(flow_slices) and extra is None:
         for flow_slice in flow_slices:
             amount = flow_slice.amount
             h_amount = h_by_name[flow_slice.name]
@@ -332,6 +382,63 @@ def handle_flow_transaction(
                     amount=amount,
                 )
             )
+    elif extra is not None and h_slices[0].name == flow_slices[0].name:
+        flow_slice = flow_slices[0]
+        amount = flow_slice.amount
+        h_signed = other.number
+        current = balances.get(
+            (other.account, flow_slice.name, other.currency), Decimal("0")
+        )
+        if current + h_signed < 0:
+            return FlowOutcome(
+                handled=True,
+                issues=(
+                    _issue(
+                        transaction,
+                        "VOLUNTARY_NEGATIVE",
+                        f"申购后 `{flow_slice.name}` 余额会变成负数",
+                        f"从 `{flow_slice.name}` 少买一点，或先补足这个用途",
+                    ),
+                ),
+            )
+        balance_deltas.append(
+            BalanceDelta(other.account, flow_slice.name, other.currency, h_signed)
+        )
+        book_deltas.append(
+            BookDelta(
+                flow_posting.account,
+                flow_slice.name,
+                flow_posting.currency,
+                amount if purchase else -amount,
+            )
+        )
+        adjustments.append(
+            AllocationAdjustment(
+                flow_slice.name, other.currency, -h_signed
+            )
+        )
+        events.append(
+            FlowBookEvent(
+                date=transaction.date,
+                account=flow_posting.account,
+                subject=flow_slice.name,
+                currency=flow_posting.currency,
+                kind=kind,
+                amount=amount,
+            )
+        )
+    elif extra is not None:
+        return FlowOutcome(
+            handled=True,
+            issues=(
+                _issue(
+                    transaction,
+                    "FLOW_MULTI_PURPOSE_UNSUPPORTED",
+                    "带收益/费用的流水申赎暂不支持改用途",
+                    "先按同一用途处理，或拆成多笔",
+                ),
+            ),
+        )
     elif len(h_slices) == 1 and len(flow_slices) == 1:
         h_slice = h_slices[0]
         flow_slice = flow_slices[0]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -52,28 +51,19 @@ def _snapshot(config_path: Path) -> dict[str, int]:
     return snapshot
 
 
-@dataclass
-class ViewState:
-    month: str
-    report: str
-    pending: str
-    status: str
-
-
 class BudgetTui(App):
     """只读总览；不编辑账本，不写文件。"""
 
     TITLE = "Beancount 预算"
     CSS = """
     Screen { layout: vertical; }
-    #body { height: 1fr; }
-    #report-pane { width: 2fr; border: solid $accent; }
-    #pending-pane { width: 1fr; border: solid $warning; }
-    #report, #pending { padding: 1 2; width: 100%; }
+    #main-pane { height: 1fr; border: solid $accent; }
+    #body { padding: 1 2; width: 100%; }
     """
     BINDINGS = [
         ("q", "quit", "退出"),
         ("r", "reload", "重算"),
+        ("p", "toggle_pending", "报告/待审"),
         ("left", "prev_month", "上月"),
         ("right", "next_month", "下月"),
     ]
@@ -83,14 +73,15 @@ class BudgetTui(App):
         self.config_path = Path(config_path)
         self.month = month or current_month()
         self._snapshot: dict[str, int] = {}
+        self._show_pending = False
+        self._status = ""
+        self._report = "载入中…"
+        self._pending = "载入中…"
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with Horizontal(id="body"):
-            with VerticalScroll(id="report-pane"):
-                yield Static("载入中…", id="report", markup=False)
-            with VerticalScroll(id="pending-pane"):
-                yield Static("载入中…", id="pending", markup=False)
+        with VerticalScroll(id="main-pane"):
+            yield Static("载入中…", id="body", markup=False)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -106,28 +97,46 @@ class BudgetTui(App):
 
     def refresh_view(self) -> None:
         try:
-            analysis = compute(self.config_path, self.month)
+            analysis = compute(self.config_path, self.month, collect_all=True)
         except InputError as error:
             self.sub_title = f"{self.month} · 配置错误"
-            self.query_one("#report", Static).update(f"配置错误：{error}")
-            self.query_one("#pending", Static).update("修好 config.yml 后自动重算。")
+            self._report = f"配置错误：{error}"
+            self._pending = "修好 config.yml 后自动重算。"
+            self._update_view()
             return
         except Exception as error:  # 不让一次坏账本杀掉整个 TUI
             self.sub_title = f"{self.month} · 计算失败"
-            self.query_one("#report", Static).update(f"计算失败：{error}")
-            self.query_one("#pending", Static).update("修好账本后自动重算。")
+            self._report = f"计算失败：{error}"
+            self._pending = "修好账本后自动重算。"
+            self._update_view()
             return
 
-        self.sub_title = f"{self.month} · {'已认证' if analysis.status == 'certified' else '待审'}"
-        self.query_one("#report", Static).update(render(analysis))
-        if analysis.status == "pending":
-            self.query_one("#pending", Static).update(pending_text(analysis))
-        else:
-            self.query_one("#pending", Static).update(certified_text(analysis))
+        status = "已认证" if analysis.status == "certified" else "待审"
+        self.sub_title = f"{self.month} · {status}"
+        self._report = render(analysis)
+        self._pending = (
+            pending_text(analysis)
+            if analysis.status == "pending"
+            else certified_text(analysis)
+        )
+        if status != self._status:
+            self._show_pending = analysis.status == "pending"
+        self._status = status
+        self._update_view()
+
+    def _update_view(self) -> None:
+        text = self._pending if self._show_pending else self._report
+        self.query_one("#body", Static).update(text)
+        view = "待审" if self._show_pending else "报告"
+        self.sub_title = f"{self.month} · {self._status or '载入中'} · {view}"
 
     def action_reload(self) -> None:
         self._snapshot = _snapshot(self.config_path)
         self.refresh_view()
+
+    def action_toggle_pending(self) -> None:
+        self._show_pending = not self._show_pending
+        self._update_view()
 
     def action_prev_month(self) -> None:
         self.month = month_shift(self.month, -1)

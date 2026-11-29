@@ -97,10 +97,10 @@ def test_allocation_month_merge_and_actual_g(tmp_path: Path) -> None:
     assert analysis.status == "certified"
     rows = {row.subject: row for row in analysis.allocations}
     assert rows["储蓄"].plan == Decimal("200")
-    assert rows["储蓄"].actual == Decimal("150")
-    assert rows["储蓄"].difference == Decimal("-50")
+    assert rows["储蓄"].actual == Decimal("200")
+    assert rows["储蓄"].difference == Decimal("0")
     assert rows["储蓄"].balance == Decimal("650")
-    assert rows["储蓄"].status == "未达标"
+    assert rows["储蓄"].status == "达标"
     assert rows["投资"].plan == Decimal("100")
     assert rows["投资"].actual == Decimal("0")
     assert rows["投资"].difference == Decimal("-100")

@@ -106,8 +106,8 @@ def test_salary_report_splits_allocation_by_month(tmp_path: Path) -> None:
 
     april = rows[("2026-04", "储蓄")]
     assert april.plan == Decimal("200")
-    assert april.actual == Decimal("-50")
-    assert april.difference == Decimal("-250")
+    assert april.actual == Decimal("0")
+    assert april.difference == Decimal("-200")
     assert april.balance == Decimal("650")
     assert april.status == "未达标"
 

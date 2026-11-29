@@ -263,6 +263,7 @@ def _apply_expense(
     expenses: dict[tuple[str, str], Decimal],
     tracking: dict[tuple[str, str], Decimal],
     events: list[FlowEvent],
+    allocation_events: list[tuple[date, str, str, Decimal]],
 ) -> Decimal:
     assets = [leg for leg in legs if leg.root == "Assets"]
     outgoing = [leg for leg in legs if leg.root == "Expenses"]
@@ -281,6 +282,11 @@ def _apply_expense(
             _account_default(config, asset.account, "expense"), asset.number
         )
         _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
+        for item, amount in zip(asset_slices, _signed(asset_slices, asset.number)):
+            if not _is_boundary((item,)):
+                allocation_events.append(
+                    (day, item.name, asset.currency, -amount)
+                )
     expense_slices = expense.explicit or _full(config.expense_category, expense.number)
 
     if not _is_boundary(expense_slices):
@@ -314,6 +320,7 @@ def _apply_card_purchase(
     tracking: dict[tuple[str, str], Decimal],
     debts: dict[tuple[str, str], Decimal],
     events: list[FlowEvent],
+    allocation_events: list[tuple[date, str, str, Decimal]],
 ) -> Decimal:
     """刷卡消费：消费类别计一次，负债科目记责任；资产腿可选。"""
 
@@ -1138,6 +1145,7 @@ def _apply(
             expenses,
             tracking,
             events,
+            allocation_events,
         )
         if expense_default != 0:
             events.append(
@@ -1174,6 +1182,7 @@ def _apply(
             tracking,
             debts,
             events,
+            allocation_events,
         )
         if expense_default != 0:
             events.append(
@@ -1289,15 +1298,20 @@ def _debs_cash(
 ) -> Decimal:
     """默认支出用途在可支付账户里的现金。"""
 
-    total = Decimal("0")
+    totals: dict[str, Decimal] = defaultdict(Decimal)
     for (account, subject, currency), amount in balances.items():
-        if subject != config.expense_purpose or currency != config.currency:
+        if currency != config.currency:
             continue
         rule = config.accounts.get(account)
         if rule is not None and not rule.payable:
             continue
-        total += amount
-    return total
+        totals[subject] += amount
+    total = totals.get(config.expense_purpose, Decimal("0"))
+    protected_shortfall = sum(
+        (amount for subject, amount in totals.items() if subject != config.expense_purpose and amount < 0),
+        Decimal("0"),
+    )
+    return total + protected_shortfall
 
 
 def _category_spent(
@@ -1392,7 +1406,7 @@ def _limit_rows(
 
         plan_amount = target.amount or Decimal("0")
         theoretical = plan_amount - spent
-        max_spendable = max(Decimal("0"), min(theoretical, debs_now))
+        max_spendable = min(theoretical, debs_now)
         overspend = max(Decimal("0"), -theoretical)
         cash_shortfall = max(Decimal("0"), -debs_now)
         if overspend > 0:
@@ -1554,8 +1568,14 @@ def compute(
     config_path: Path,
     month: str | None = None,
     cycle_start: str | None = None,
+    *,
+    collect_all: bool = False,
 ) -> Analysis:
-    """读入三份输入，算出月报或发薪周期报告。"""
+    """读入三份输入，算出月报或发薪周期报告。
+
+    `collect_all=True` 用于待审巡检：跳过出问题的交易继续扫，尽量列出全部
+    待审项；此时数字不可信，只用于补标签。
+    """
 
     config = load_config(Path(config_path))
     plan = load_plan(config.budgets)
@@ -1686,7 +1706,8 @@ def compute(
             )
         except RuleError as error:
             issues.append(_issue(transaction, error))
-            break
+            if not collect_all:
+                break
 
     for boundary in pending_boundaries:
         snapshots[boundary] = dict(balances)
