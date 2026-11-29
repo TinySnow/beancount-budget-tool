@@ -1,6 +1,6 @@
 # budget-tool Windows 使用说明
 
-1. 解压整个目录，不要只复制 exe。
+1. 解压整个目录，保留 `budget-tool.exe` 和 `_internal`，不要只复制 exe。
 2. 双击或从终端运行 `budget-tool.exe`。
 3. 常用命令：
 

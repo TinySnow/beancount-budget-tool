@@ -69,15 +69,17 @@ jobs:
           architecture: x64
       - name: Install build dependencies
         run: python -m pip install . -r packaging/requirements.txt
-      - name: Build one-file executable
+      - name: Build folder executable
+        env:
+          BUDGET_BUNDLE_MODE: onedir
         run: python -m PyInstaller --clean --noconfirm packaging/budget-tool.spec
-      - name: Smoke-test executable outside checkout
-        run: python packaging/smoke.py dist/budget-tool.exe
+      - name: Smoke-test folder executable outside checkout
+        run: python packaging/smoke.py dist/budget-tool-portable/budget-tool.exe --onedir
       - name: Prepare Windows download
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist/windows-x64
-          Copy-Item dist/budget-tool.exe dist/windows-x64/
+          Copy-Item dist/budget-tool-portable/* dist/windows-x64/ -Recurse
           Copy-Item packaging/WINDOWS-START.md dist/windows-x64/START-HERE.md
           Copy-Item README.md,LICENSE dist/windows-x64/
           New-Item -ItemType Directory -Path dist/windows-x64/examples

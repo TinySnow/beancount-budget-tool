@@ -37,12 +37,16 @@ def run(binary: Path, *args: str, code: int = 0, cwd: Path) -> str:
 
 def main() -> None:
     executable = Path(sys.argv[1]).resolve()
+    onedir = "--onedir" in sys.argv[2:]
     source = Path(__file__).resolve().parents[1]
     with TemporaryDirectory(prefix="budget-tool-smoke-") as temporary:
         directory = (Path(temporary) / "独立运行 空格").resolve()
         directory.mkdir()
         binary = directory / executable.name
-        shutil.copy2(executable, binary)
+        if onedir:
+            shutil.copytree(executable.parent, directory, dirs_exist_ok=True)
+        else:
+            shutil.copy2(executable, binary)
 
         run(binary, "--help", cwd=directory)
         run(
