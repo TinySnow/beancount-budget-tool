@@ -91,6 +91,12 @@ def _render_report(analysis: Analysis) -> str:
     ]
     lines.extend(_table(("账户", "用途", "余额"), balance_rows) if balance_rows else ["  （无）"])
 
+    lines.extend(["", "【预算外】"])
+    unbudgeted_rows = [
+        (row.account, _money(row.amount)) for row in analysis.unbudgeted
+    ]
+    lines.extend(_table(("账户", "金额"), unbudgeted_rows) if unbudgeted_rows else ["  （无）"])
+
     lines.extend(["", "【本期消费（自然月）】"])
     expense_rows = [
         (row.subject, _money(row.amount)) for row in analysis.expenses
@@ -106,6 +112,21 @@ def _render_report(analysis: Analysis) -> str:
     lines.extend(
         [
             "",
+            "【本期负债】",
+            f"  借入：{_money(analysis.debt_borrowed)} {config.currency}",
+            f"  还债：{_money(analysis.debt_repaid)} {config.currency}",
+        ]
+    )
+    debt_rows = [(row.subject, _money(row.amount)) for row in analysis.debts]
+    if debt_rows:
+        lines.append("  期末责任：")
+        lines.extend("  " + line for line in _table(("负债科目", "余额"), debt_rows))
+    else:
+        lines.append("  期末责任：（无）")
+
+    lines.extend(
+        [
+            "",
             "【默认值】",
             f"  默认收入用途：{config.income_purpose}",
             f"  默认支出用途：{config.expense_purpose}",
@@ -114,8 +135,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
-            "注：当前为里程碑 2，只计算自然月消费和用途余额；"
-            "发薪周期额度、最多可花、负债和证券尚未实现。",
+            "注：当前为里程碑 2.5，只计算自然月消费、用途余额、负债和预算外；"
+            "发薪周期额度、最多可花和证券尚未实现。",
         ]
     )
     return "\n".join(lines) + "\n"

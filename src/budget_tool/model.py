@@ -94,6 +94,24 @@ class TrackingRow:
 
 
 @dataclass(frozen=True)
+class DebtRow:
+    """某个负债科目在报告期末的责任余额。"""
+
+    subject: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class UnbudgetedRow:
+    """某个账户里没有进入预算系统的余额。"""
+
+    account: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
 class Issue:
     """一条待审问题，固定包含四段说明。"""
 
@@ -121,6 +139,10 @@ class Analysis:
     balances: tuple[BalanceRow, ...]
     expenses: tuple[ExpenseRow, ...]
     tracking: tuple[TrackingRow, ...]
+    debts: tuple[DebtRow, ...]
+    unbudgeted: tuple[UnbudgetedRow, ...]
     income_default: Decimal
     expense_default: Decimal
+    debt_borrowed: Decimal
+    debt_repaid: Decimal
     issues: tuple[Issue, ...]

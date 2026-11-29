@@ -13,11 +13,13 @@ from .ledger import Transaction, load_ledger
 from .model import (
     Analysis,
     BalanceRow,
+    DebtRow,
     ExpenseRow,
     Issue,
     Slice,
     Source,
     TrackingRow,
+    UnbudgetedRow,
 )
 from .plan import load_plan
 from .tags import parse_tag, parse_tracking
@@ -81,6 +83,10 @@ def _signed(slices: tuple[Slice, ...], number: Decimal) -> tuple[Decimal, ...]:
 
 def _full(subject: str, total: Decimal) -> tuple[Slice, ...]:
     return (Slice(subject, abs(total)),)
+
+
+def _is_boundary(slices: tuple[Slice, ...] | None) -> bool:
+    return slices is not None and len(slices) == 1 and slices[0].name == "-"
 
 
 def _account_default(config, account: str, kind: str) -> str:
@@ -165,13 +171,6 @@ def _parse_legs(transaction: Transaction, currency: str) -> list[_Leg]:
                 str(exc),
                 f"改成 `{field}: \"名称 金额，名称 金额\"`，或单一名目 `{field}: \"名称\"`",
             ) from exc
-        if explicit is not None and any(item.name == "-" for item in explicit):
-            raise RuleError(
-                "BOUNDARY_UNSUPPORTED",
-                "里程碑 2 暂不支持 `-` 预算外分录",
-                "先去掉 `-`，等预算外支持后再加",
-            )
-
         legs.append(
             _Leg(
                 account=posting.account,
@@ -193,9 +192,13 @@ def _apply_asset(
     slices: tuple[Slice, ...],
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
+    unbudgeted: dict[tuple[str, str], Decimal],
 ) -> None:
-    for name, amount in zip((item.name for item in slices), _signed(slices, leg.number)):
-        _add(balances, leg.account, name, leg.currency, amount)
+    if _is_boundary(slices):
+        unbudgeted[(leg.account, leg.currency)] += leg.number
+    else:
+        for name, amount in zip((item.name for item in slices), _signed(slices, leg.number)):
+            _add(balances, leg.account, name, leg.currency, amount)
     actual[(leg.account, leg.currency)] += leg.number
 
 
@@ -204,6 +207,7 @@ def _apply_income(
     config,
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
+    unbudgeted: dict[tuple[str, str], Decimal],
 ) -> Decimal:
     assets = [leg for leg in legs if leg.root == "Assets"]
     incomes = [leg for leg in legs if leg.root == "Income"]
@@ -221,8 +225,10 @@ def _apply_income(
         _account_default(config, asset.account, "income"), asset.number
     )
     income_slices = income.explicit or _full(config.income_category, income.number)
-    _apply_asset(asset, asset_slices, balances, actual)
-    return -sum(_signed(income_slices, income.number)) if income.explicit is None else Decimal("0")
+    _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
+    if income.explicit is None:
+        return -sum(_signed(income_slices, income.number))
+    return Decimal("0")
 
 
 def _apply_expense(
@@ -230,6 +236,7 @@ def _apply_expense(
     config,
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
+    unbudgeted: dict[tuple[str, str], Decimal],
     expenses: dict[tuple[str, str], Decimal],
     tracking: dict[tuple[str, str], Decimal],
 ) -> Decimal:
@@ -249,20 +256,115 @@ def _apply_expense(
         _account_default(config, asset.account, "expense"), asset.number
     )
     expense_slices = expense.explicit or _full(config.expense_category, expense.number)
-    _apply_asset(asset, asset_slices, balances, actual)
+    _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
 
-    for item in expense_slices:
-        expenses[(item.name, expense.currency)] += (
-            item.amount if expense.number >= 0 else -item.amount
-        )
+    if not _is_boundary(expense_slices):
+        for item in expense_slices:
+            expenses[(item.name, expense.currency)] += (
+                item.amount if expense.number >= 0 else -item.amount
+            )
     for name in expense.tracking:
         tracking[(name, expense.currency)] += expense.number
 
-    return (
-        sum(_signed(expense_slices, expense.number))
-        if expense.explicit is None
-        else Decimal("0")
+    if expense.explicit is None:
+        return sum(_signed(expense_slices, expense.number))
+    return Decimal("0")
+
+
+def _apply_card_purchase(
+    legs: list[_Leg],
+    config,
+    expenses: dict[tuple[str, str], Decimal],
+    tracking: dict[tuple[str, str], Decimal],
+    debts: dict[tuple[str, str], Decimal],
+) -> Decimal:
+    """刷卡消费：消费类别计一次，负债科目记责任；没有资产现金变动。"""
+
+    outgoing = [leg for leg in legs if leg.root == "Expenses"]
+    liabilities = [leg for leg in legs if leg.root == "Liabilities"]
+    if len(outgoing) != 1 or len(liabilities) != 1:
+        raise RuleError(
+            "CARD_SHAPE_UNSUPPORTED",
+            "里程碑 2.5 只支持一消费一负债的刷卡交易",
+            "把刷卡交易拆成一笔消费和一笔负债",
+        )
+    expense, liability = outgoing[0], liabilities[0]
+    if expense.number + liability.number != 0:
+        raise RuleError("NOT_BALANCED", "消费腿和负债腿金额不相等", "检查金额，保持复式记账平衡")
+
+    expense_slices = expense.explicit or _full(config.expense_category, expense.number)
+    if not _is_boundary(expense_slices):
+        for item in expense_slices:
+            expenses[(item.name, expense.currency)] += (
+                item.amount if expense.number >= 0 else -item.amount
+            )
+    for name in expense.tracking:
+        tracking[(name, expense.currency)] += expense.number
+
+    if not _is_boundary(liability.explicit):
+        liability_slices = liability.explicit or _full(
+            config.expense_category, liability.number
+        )
+        for item, amount in zip(liability_slices, _signed(liability_slices, liability.number)):
+            debts[(item.name, liability.currency)] -= amount
+
+    if expense.explicit is None:
+        return sum(_signed(expense_slices, expense.number))
+    return Decimal("0")
+
+
+def _apply_debt(
+    legs: list[_Leg],
+    config,
+    balances: dict[tuple[str, str, str], Decimal],
+    actual: dict[tuple[str, str], Decimal],
+    unbudgeted: dict[tuple[str, str], Decimal],
+    debts: dict[tuple[str, str], Decimal],
+    debt_totals: dict[str, Decimal],
+) -> None:
+    """资产和负债之间：还债或借入。"""
+
+    assets = [leg for leg in legs if leg.root == "Assets"]
+    liabilities = [leg for leg in legs if leg.root == "Liabilities"]
+    if len(assets) != 1 or len(liabilities) != 1:
+        raise RuleError(
+            "DEBT_SHAPE_UNSUPPORTED",
+            "里程碑 2.5 只支持一资产一负债的还款或借入",
+            "把这笔交易拆成一笔资产支付和一笔负债",
+        )
+    asset, liability = assets[0], liabilities[0]
+    if asset.number + liability.number != 0:
+        raise RuleError("NOT_BALANCED", "资产腿和负债腿金额不相等", "检查金额，保持复式记账平衡")
+
+    asset_slices = asset.explicit or _full(
+        _account_default(config, asset.account, "expense"), asset.number
     )
+    _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
+
+    if _is_boundary(liability.explicit):
+        return
+    liability_slices = liability.explicit or _full(config.expense_category, liability.number)
+    for item, amount in zip(liability_slices, _signed(liability_slices, liability.number)):
+        delta = -amount
+        current = debts.get((item.name, liability.currency), Decimal("0"))
+        new_balance = current + delta
+        if new_balance < 0:
+            available = [
+                subject
+                for (subject, currency), value in debts.items()
+                if currency == liability.currency and value > 0
+            ]
+            hint = "、".join(sorted(available)) if available else "该账户当前没有未还负债"
+            raise RuleError(
+                "DEBT_OVERPAID",
+                f"还款后 `{item.name}` 责任余额会变成 {new_balance}",
+                f"把这笔还款的 budget 改成原来借款的负债科目（当前有余额：{hint}）",
+            )
+        debts[(item.name, liability.currency)] = new_balance
+        if delta > 0:
+            debt_totals["borrowed"] += delta
+        elif delta < 0:
+            debt_totals["repaid"] += -delta
 
 
 def _nonzero_subjects(
@@ -294,6 +396,7 @@ def _apply_transfer(
     legs: list[_Leg],
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
+    unbudgeted: dict[tuple[str, str], Decimal],
 ) -> None:
     if sum((leg.number for leg in legs), Decimal("0")) != 0:
         raise RuleError(
@@ -302,6 +405,39 @@ def _apply_transfer(
             "检查两侧金额，资产搬到资产不应凭空增减",
         )
     accounts = {leg.account for leg in legs}
+
+    if any(_is_boundary(leg.explicit) for leg in legs):
+        if len(legs) != 2:
+            raise RuleError(
+                "BOUNDARY_TRANSFER_UNSUPPORTED",
+                "预算外转移暂时只支持一笔转出、一笔转入",
+                "把这笔资产转移拆成两笔",
+            )
+        for leg in legs:
+            if _is_boundary(leg.explicit):
+                unbudgeted[(leg.account, leg.currency)] += leg.number
+            else:
+                slices = leg.explicit or _infer_full(
+                    leg.account, leg.currency, leg.number, balances
+                )
+                if leg.number < 0:
+                    for item in slices:
+                        current = balances.get(
+                            (leg.account, item.name, leg.currency), Decimal("0")
+                        )
+                        if current - item.amount < 0:
+                            raise RuleError(
+                                "VOLUNTARY_NEGATIVE",
+                                f"自愿调减后 `{item.name}` 余额会变成负数",
+                                f"从 `{item.name}` 少转一点，或先补足这个用途",
+                            )
+                for item, amount in zip(slices, _signed(slices, leg.number)):
+                    if _is_boundary((item,)):
+                        unbudgeted[(leg.account, leg.currency)] += amount
+                    else:
+                        _add(balances, leg.account, item.name, leg.currency, amount)
+            actual[(leg.account, leg.currency)] += leg.number
+        return
 
     if len(accounts) == 1:
         # 同一实际账户下的虚拟调拨：允许两侧用途向量不同。
@@ -375,8 +511,11 @@ def _apply(
     config,
     balances: dict[tuple[str, str, str], Decimal],
     actual: dict[tuple[str, str], Decimal],
+    unbudgeted: dict[tuple[str, str], Decimal],
     expenses: dict[tuple[str, str], Decimal],
     tracking: dict[tuple[str, str], Decimal],
+    debts: dict[tuple[str, str], Decimal],
+    debt_totals: dict[str, Decimal],
 ) -> tuple[Decimal, Decimal]:
     for key in ("fund", "budget", "tracking"):
         if key in transaction.meta:
@@ -395,19 +534,25 @@ def _apply(
     legs = _parse_legs(transaction, config.currency)
     roots = {leg.root for leg in legs}
     if roots == {"Assets", "Income"}:
-        return _apply_income(legs, config, balances, actual), Decimal("0")
+        return _apply_income(legs, config, balances, actual, unbudgeted), Decimal("0")
     if roots == {"Assets", "Expenses"}:
         expense_default = _apply_expense(
-            legs, config, balances, actual, expenses, tracking
+            legs, config, balances, actual, unbudgeted, expenses, tracking
         )
         return Decimal("0"), expense_default
     if roots == {"Assets"}:
-        _apply_transfer(legs, balances, actual)
+        _apply_transfer(legs, balances, actual, unbudgeted)
+        return Decimal("0"), Decimal("0")
+    if roots == {"Expenses", "Liabilities"}:
+        expense_default = _apply_card_purchase(legs, config, expenses, tracking, debts)
+        return Decimal("0"), expense_default
+    if roots == {"Assets", "Liabilities"}:
+        _apply_debt(legs, config, balances, actual, unbudgeted, debts, debt_totals)
         return Decimal("0"), Decimal("0")
     raise RuleError(
         "SHAPE_UNSUPPORTED",
-        f"里程碑 2 暂不支持这种交易形态：{' + '.join(sorted(roots))}",
-        "先处理工资、消费和资产间划拨；负债、证券留给后面里程碑",
+        f"里程碑 2.5 暂不支持这种交易形态：{' + '.join(sorted(roots))}",
+        "先处理工资、消费、刷卡、还款、借入和资产间划拨；证券留给后面里程碑",
     )
 
 
@@ -492,8 +637,12 @@ def _pending(
         balances=(),
         expenses=(),
         tracking=(),
+        debts=(),
+        unbudgeted=(),
         income_default=Decimal("0"),
         expense_default=Decimal("0"),
+        debt_borrowed=Decimal("0"),
+        debt_repaid=Decimal("0"),
         issues=issues,
     )
 
@@ -523,8 +672,11 @@ def compute(config_path: Path, month: str) -> Analysis:
     for (account, currency), amount in opening_actual.items():
         actual[(account, currency)] += amount
 
+    unbudgeted: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     expenses: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    debts: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    debt_totals = {"borrowed": Decimal("0"), "repaid": Decimal("0")}
     income_default = Decimal("0")
     expense_default = Decimal("0")
     issues: list[Issue] = []
@@ -532,7 +684,15 @@ def compute(config_path: Path, month: str) -> Analysis:
     for transaction in transactions:
         try:
             income_delta, expense_delta = _apply(
-                transaction, config, balances, actual, expenses, tracking
+                transaction,
+                config,
+                balances,
+                actual,
+                unbudgeted,
+                expenses,
+                tracking,
+                debts,
+                debt_totals,
             )
             income_default += income_delta
             expense_default += expense_delta
@@ -549,6 +709,7 @@ def compute(config_path: Path, month: str) -> Analysis:
             for (item_account, _subject, item_currency), amount in balances.items()
             if item_account == account and item_currency == currency
         )
+        subject_total += unbudgeted.get((account, currency), Decimal("0"))
         if subject_total != actual_amount:
             raise RuntimeError(
                 f"内部对账失败：{account} {currency} 账户余额 {actual_amount}，用途合计 {subject_total}"
@@ -569,6 +730,16 @@ def compute(config_path: Path, month: str) -> Analysis:
         for (name, currency), amount in sorted(tracking.items())
         if amount != 0
     )
+    debt_rows = tuple(
+        DebtRow(subject=subject, currency=currency, amount=amount)
+        for (subject, currency), amount in sorted(debts.items())
+        if amount != 0
+    )
+    unbudgeted_rows = tuple(
+        UnbudgetedRow(account=account, currency=currency, amount=amount)
+        for (account, currency), amount in sorted(unbudgeted.items())
+        if amount != 0
+    )
     return Analysis(
         status="certified",
         config=config,
@@ -579,7 +750,11 @@ def compute(config_path: Path, month: str) -> Analysis:
         balances=rows,
         expenses=expense_rows,
         tracking=tracking_rows,
+        debts=debt_rows,
+        unbudgeted=unbudgeted_rows,
         income_default=income_default,
         expense_default=expense_default,
+        debt_borrowed=debt_totals["borrowed"],
+        debt_repaid=debt_totals["repaid"],
         issues=(),
     )
