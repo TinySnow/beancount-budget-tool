@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from calendar import monthrange
 from datetime import date
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from .audit import certified_text, pending_text
 from .config import load_config
 from .engine import compute
 from .errors import InputError
+from .periods import cap_at, cycle_at
+from .plan import load_plan
 from .report import render
 
 
@@ -29,6 +32,25 @@ def month_shift(month: str, delta: int) -> str:
 def current_month() -> str:
     today = date.today()
     return f"{today:%Y-%m}"
+
+
+def salary_cycle_start(plan, month: str) -> date | None:
+    """返回某自然月内的工资周期起点；没有日期键时返回 None。"""
+
+    year, month_number = (int(part) for part in month.split("-", 1))
+    starts = [
+        rule.date
+        for rule in plan.rules
+        if not rule.is_month
+        and (rule.date.year, rule.date.month) == (year, month_number)
+    ]
+    if starts:
+        return max(starts)
+    end = date(year, month_number, monthrange(year, month_number)[1])
+    cap = cap_at(plan, end)
+    if cap is not None and (cap.start.year, cap.start.month) == (year, month_number):
+        return cap.start
+    return None
 
 
 def _snapshot(config_path: Path) -> dict[str, int]:
@@ -64,6 +86,7 @@ class BudgetTui(App):
         ("q", "quit", "退出"),
         ("r", "reload", "重算"),
         ("p", "toggle_pending", "报告/待审"),
+        ("c", "toggle_cycle", "自然月/工资周期"),
         ("left", "prev_month", "上月"),
         ("right", "next_month", "下月"),
     ]
@@ -74,6 +97,7 @@ class BudgetTui(App):
         self.month = month or current_month()
         self._snapshot: dict[str, int] = {}
         self._show_pending = False
+        self._salary_cycle = False
         self._status = ""
         self._report = "载入中…"
         self._pending = "载入中…"
@@ -96,8 +120,45 @@ class BudgetTui(App):
             self.refresh_view()
 
     def refresh_view(self) -> None:
+        cycle_start = None
+        if self._salary_cycle:
+            try:
+                config = load_config(self.config_path)
+                plan = load_plan(config.budgets)
+                self._plan = plan
+                cycle_start = salary_cycle_start(plan, self.month)
+            except InputError as error:
+                self._report = f"配置错误：{error}"
+                self._pending = "修好 config.yml 后自动重算。"
+                self._status = "配置错误"
+                self._update_view()
+                return
+            if cycle_start is None:
+                self._report = (
+                    f"{self.month} 没有工资周期键。\n\n"
+                    "在 budget.yml 里为这个月写一个 `YYYY-MM-DD` 周期键。"
+                )
+                self._pending = "没有可显示的工资周期。"
+                self._status = "无周期"
+                self._update_view()
+                return
+            cap = cycle_at(self._plan, cycle_start)
+            if cap is None or cap.end is None:
+                self._report = (
+                    f"{cycle_start:%Y-%m-%d} 开始的工资周期没有结束日期。\n\n"
+                    "在 budget.yml 里补下一个 `YYYY-MM-DD` 周期键，才能确定本周期截止日。"
+                )
+                self._pending = "缺少下一个工资周期键。"
+                self._status = "周期未完成"
+                self._update_view()
+                return
         try:
-            analysis = compute(self.config_path, self.month, collect_all=True)
+            analysis = compute(
+                self.config_path,
+                None if self._salary_cycle else self.month,
+                cycle_start.isoformat() if cycle_start is not None else None,
+                collect_all=True,
+            )
         except InputError as error:
             self.sub_title = f"{self.month} · 配置错误"
             self._report = f"配置错误：{error}"
@@ -128,7 +189,8 @@ class BudgetTui(App):
         text = self._pending if self._show_pending else self._report
         self.query_one("#body", Static).update(text)
         view = "待审" if self._show_pending else "报告"
-        self.sub_title = f"{self.month} · {self._status or '载入中'} · {view}"
+        mode = "工资周期" if self._salary_cycle else "自然月"
+        self.sub_title = f"{self.month} · {mode} · {self._status or '载入中'} · {view}"
 
     def action_reload(self) -> None:
         self._snapshot = _snapshot(self.config_path)
@@ -137,6 +199,10 @@ class BudgetTui(App):
     def action_toggle_pending(self) -> None:
         self._show_pending = not self._show_pending
         self._update_view()
+
+    def action_toggle_cycle(self) -> None:
+        self._salary_cycle = not self._salary_cycle
+        self.refresh_view()
 
     def action_prev_month(self) -> None:
         self.month = month_shift(self.month, -1)
