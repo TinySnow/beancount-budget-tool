@@ -924,12 +924,12 @@ def _cash_entries(
                 "现金腿没有写 fund，且无法从证券来源推断用途",
                 "给现金腿显式写 fund 切片",
             )
-        funds = list(choices)
-        values = [choices[fund] for fund in funds]
-        parts = _allocate(amount, values)
-        for fund, part in zip(funds, parts):
-            entries.append((leg.account, leg.currency, fund, part))
-            residual[fund] -= part
+        # 显式现金腿已经锁定其他用途；无 fund 的腿整体落到剩余金额
+        # 最大的用途。几厘钱的成本/手续费拆分差不能把整数现金腿摊到
+        # 另一个用途，否则会和账本里的现金腿金额不一致。
+        fund = max(choices, key=choices.get)
+        entries.append((leg.account, leg.currency, fund, amount))
+        residual[fund] -= amount
     return entries
 
 
@@ -1075,10 +1075,9 @@ def _apply_securities(
                 f"现金支出 {cash_out}，成本 {total_cost}，手续费 {fee_total}",
             )
         fee_parts = _allocate(fee_total, costs)
-        inferred = {
-            fund: cost + fee_part
-            for fund, cost, fee_part in zip(funds, costs, fee_parts)
-        }
+        inferred: dict[str, Decimal] = defaultdict(Decimal)
+        for fund, cost, fee_part in zip(funds, costs, fee_parts):
+            inferred[fund] += cost + fee_part
         entries = _cash_entries(cash_legs, inferred)
         if sum((amount for *_rest, amount in entries), Decimal("0")) != cash_out:
             raise RuleError(
@@ -1171,7 +1170,9 @@ def _apply_securities(
         else:
             holdings[key] = (new_quantity, old_cost - cost)
 
-    inferred = {fund: amount for fund, amount in zip(funds, net_parts)}
+    inferred: dict[str, Decimal] = defaultdict(Decimal)
+    for fund, amount in zip(funds, net_parts):
+        inferred[fund] += amount
     entries = _cash_entries(cash_legs, inferred)
     if sum((amount for *_rest, amount in entries), Decimal("0")) != cash_in:
         raise RuleError(
