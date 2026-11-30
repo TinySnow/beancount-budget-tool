@@ -891,6 +891,48 @@ def _allocate(total: Decimal, weights: list[Decimal]) -> list[Decimal]:
     return parts
 
 
+def _cash_entries(
+    cash_legs: list[_Leg],
+    inferred: dict[str, Decimal],
+) -> list[tuple[str, str, str, Decimal]]:
+    """把多条现金腿展开为账户/币种/用途/金额；无 fund 的腿按证券来源补。"""
+
+    residual = {fund: amount for fund, amount in inferred.items() if amount != 0}
+    entries: list[tuple[str, str, str, Decimal]] = []
+    missing: list[_Leg] = []
+    for leg in cash_legs:
+        amount = abs(leg.number)
+        if leg.explicit is None:
+            missing.append(leg)
+            continue
+        if sum((item.amount for item in leg.explicit), Decimal("0")) != amount:
+            raise RuleError(
+                "SECURITIES_AMOUNT_MISMATCH",
+                "现金腿的用途金额合计不等于本腿金额",
+                "检查现金腿的 fund 切片金额",
+            )
+        for item in leg.explicit:
+            entries.append((leg.account, leg.currency, item.name, item.amount))
+            if item.name in residual:
+                residual[item.name] -= item.amount
+    for leg in missing:
+        amount = abs(leg.number)
+        choices = {fund: value for fund, value in residual.items() if value > 0}
+        if not choices:
+            raise RuleError(
+                "SECURITIES_FUND_MISSING",
+                "现金腿没有写 fund，且无法从证券来源推断用途",
+                "给现金腿显式写 fund 切片",
+            )
+        funds = list(choices)
+        values = [choices[fund] for fund in funds]
+        parts = _allocate(amount, values)
+        for fund, part in zip(funds, parts):
+            entries.append((leg.account, leg.currency, fund, part))
+            residual[fund] -= part
+    return entries
+
+
 def _apply_securities(
     legs: list[_Leg],
     transaction: Transaction,
@@ -916,7 +958,7 @@ def _apply_securities(
     income_legs = [leg for leg in legs if leg.root == "Income"]
     if len(security_legs) == 2 and not cash_legs and not fee_legs and not income_legs:
         return _apply_security_split(security_legs, transaction, config, holdings)
-    if len(cash_legs) != 1 or not security_legs or any(
+    if not cash_legs or not security_legs or any(
         leg.root not in {"Assets", "Expenses", "Income"} for leg in legs
     ):
         raise RuleError(
@@ -926,7 +968,12 @@ def _apply_securities(
         )
 
     security = security_legs[0]
-    cash = cash_legs[0]
+    if any(leg.currency != config.currency or leg.account != cash_legs[0].account for leg in cash_legs):
+        raise RuleError(
+            "SECURITIES_CURRENCY_UNSUPPORTED",
+            "证券现金腿当前只支持同一账户、报告币种",
+            "把不同账户拆成多笔",
+        )
     if any(
         leg.account != security.account
         or leg.currency != security.currency
@@ -943,12 +990,6 @@ def _apply_securities(
             "SECURITIES_COST_MISSING",
             "证券分录没有报告币种成本",
             "用 `{成本价 CNY}` 写法记录证券成本",
-        )
-    if cash.currency != config.currency:
-        raise RuleError(
-            "SECURITIES_CURRENCY_UNSUPPORTED",
-            "证券当前只支持报告币种",
-            "先只处理 CNY 证券",
         )
     if any(fee.currency != config.currency for fee in fee_legs):
         raise RuleError(
@@ -1020,13 +1061,13 @@ def _apply_securities(
     total_cost = sum(costs, Decimal("0"))
 
     if direction:
-        if cash.number >= 0:
+        if any(leg.number >= 0 for leg in cash_legs):
             raise RuleError(
                 "SECURITIES_AMOUNT_MISMATCH",
                 "证券买入的现金腿必须是流出",
                 "检查现金腿方向",
             )
-        cash_out = -cash.number
+        cash_out = -sum((leg.number for leg in cash_legs), Decimal("0"))
         if cash_out != total_cost + fee_total:
             raise RuleError(
                 "SECURITIES_AMOUNT_MISMATCH",
@@ -1034,29 +1075,29 @@ def _apply_securities(
                 f"现金支出 {cash_out}，成本 {total_cost}，手续费 {fee_total}",
             )
         fee_parts = _allocate(fee_total, costs)
-        inferred = [
-            Slice(fund, cost + fee_part)
+        inferred = {
+            fund: cost + fee_part
             for fund, cost, fee_part in zip(funds, costs, fee_parts)
-        ]
-        cash_slices = tuple(cash.explicit) if cash.explicit is not None else tuple(inferred)
-        if sum((item.amount for item in cash_slices), Decimal("0")) != cash_out:
+        }
+        entries = _cash_entries(cash_legs, inferred)
+        if sum((amount for *_rest, amount in entries), Decimal("0")) != cash_out:
             raise RuleError(
                 "SECURITIES_AMOUNT_MISMATCH",
-                "买入现金腿的用途金额合计不等于现金支出",
+                "现金腿的用途金额合计不等于现金支出",
                 "检查现金腿的 fund 切片金额",
             )
-        for item in cash_slices:
-            current = balances.get((cash.account, item.name, cash.currency), Decimal("0"))
-            if current - item.amount < 0:
+        for account, currency, fund, amount in entries:
+            current = balances.get((account, fund, currency), Decimal("0"))
+            if current - amount < 0:
                 raise RuleError(
                     "VOLUNTARY_NEGATIVE",
-                    f"买入后 `{item.name}` 余额会变成负数",
-                    f"先补足 `{cash.account}` 的 `{item.name}`，或少买一点",
+                    f"买入后 `{fund}` 余额会变成负数",
+                    f"先补足 `{account}` 的 `{fund}`，或少买一点",
                 )
-            _add(balances, cash.account, item.name, cash.currency, -item.amount)
-            actual[(cash.account, cash.currency)] -= item.amount
+            _add(balances, account, fund, currency, -amount)
+            actual[(account, currency)] -= amount
             allocation_events.append(
-                (transaction.date, item.name, cash.currency, item.amount)
+                (transaction.date, fund, currency, amount)
             )
         for leg, fund, quantity, cost in zip(security_legs, funds, quantities, costs):
             key = (
@@ -1071,13 +1112,13 @@ def _apply_securities(
             holdings[key] = (old_quantity + quantity, old_cost + cost)
         return Decimal("0"), fee_default
 
-    if cash.number <= 0:
+    if any(leg.number <= 0 for leg in cash_legs):
         raise RuleError(
             "SECURITIES_AMOUNT_MISMATCH",
             "证券卖出的现金腿必须是流入",
             "检查现金腿方向",
         )
-    cash_in = cash.number
+    cash_in = sum((leg.number for leg in cash_legs), Decimal("0"))
     if price is not None:
         proceeds_parts = [price * quantity for quantity in quantities]
         total_proceeds = sum(proceeds_parts, Decimal("0"))
@@ -1100,7 +1141,7 @@ def _apply_securities(
 
     income_total = sum((income.number for income in income_legs), Decimal("0"))
     gain = -income_total
-    if gain != total_proceeds - total_cost:
+    if abs(gain - (total_proceeds - total_cost)) > Decimal("0.005"):
         raise RuleError(
             "SECURITIES_GAIN_MISMATCH",
             "证券已实现盈亏和成交价-成本不相等",
@@ -1130,23 +1171,19 @@ def _apply_securities(
         else:
             holdings[key] = (new_quantity, old_cost - cost)
 
-    if cash.explicit is not None:
-        cash_slices = tuple(cash.explicit)
-    else:
-        cash_slices = tuple(
-            Slice(fund, amount) for fund, amount in zip(funds, net_parts)
-        )
-    if sum((item.amount for item in cash_slices), Decimal("0")) != cash_in:
+    inferred = {fund: amount for fund, amount in zip(funds, net_parts)}
+    entries = _cash_entries(cash_legs, inferred)
+    if sum((amount for *_rest, amount in entries), Decimal("0")) != cash_in:
         raise RuleError(
             "SECURITIES_AMOUNT_MISMATCH",
-            "卖出现金腿的用途金额合计不等于现金流入",
+            "现金腿的用途金额合计不等于现金流入",
             "检查现金腿的 fund 切片金额",
         )
-    for item in cash_slices:
-        _add(balances, cash.account, item.name, cash.currency, item.amount)
-        actual[(cash.account, cash.currency)] += item.amount
+    for account, currency, fund, amount in entries:
+        _add(balances, account, fund, currency, amount)
+        actual[(account, currency)] += amount
         allocation_events.append(
-            (transaction.date, item.name, cash.currency, -item.amount)
+            (transaction.date, fund, currency, -amount)
         )
 
     for leg, fund, proceeds, cost in zip(

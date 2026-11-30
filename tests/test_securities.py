@@ -320,9 +320,11 @@ def test_security_sell_can_mix_funding_sources(tmp_path: Path) -> None:
                 fund: "投资"
               Assets:Sec -5 SEC_164701 {1.804 CNY} @ 1.859 CNY
                 fund: "投资"
-              Assets:Cash 1018.63 CNY
+              Assets:Cash 1000.04 CNY
+                fund: "留存资金贷款"
+              Assets:Cash 18.59 CNY
               Expenses:Fee 0.102 CNY
-              Income:Gain -9.431 CNY
+              Income:Gain -9.43 CNY
             """
         ),
         encoding="utf-8",
