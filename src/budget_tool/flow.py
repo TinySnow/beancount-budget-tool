@@ -380,6 +380,7 @@ def handle_flow_transaction(
                     currency=flow_posting.currency,
                     kind=kind,
                     amount=amount,
+                    source=transaction.source,
                 )
             )
     elif extra is not None and h_slices[0].name == flow_slices[0].name:

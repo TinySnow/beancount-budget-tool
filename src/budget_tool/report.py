@@ -179,6 +179,41 @@ def _render_report(analysis: Analysis) -> str:
     else:
         lines.append("  （没有设增值目标的科目）")
 
+    lines.extend(["", "【本期流量】"])
+    event_labels = {
+        "income_default": "默认收入",
+        "expense_default": "默认消费",
+        "expense": "消费",
+        "tracking": "追踪专题",
+        "debt_borrowed": "借入",
+        "debt_repaid": "还债",
+    }
+    period_events = [
+        event
+        for event in analysis.events
+        if analysis.period_start <= event.date <= analysis.as_of
+    ]
+    if period_events:
+        event_rows = [
+            (
+                event.date.isoformat(),
+                event_labels.get(event.kind, event.kind),
+                event.subject,
+                event.currency,
+                _money(event.amount),
+                str(event.source) if event.source is not None else "—",
+            )
+            for event in sorted(period_events, key=lambda item: (item.date, str(item.source or ""), item.kind))
+        ]
+        lines.extend(
+            _table(
+                ("日期", "类型", "科目", "币种", "金额", "来源"),
+                event_rows,
+            )
+        )
+    else:
+        lines.append("  （无）")
+
     lines.extend(["", "【用途汇总】"])
     purpose_totals: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     for row in analysis.balances:
@@ -352,6 +387,24 @@ def _render_report(analysis: Analysis) -> str:
         )
     else:
         lines.append("  期末责任：（无）")
+
+    lines.extend(["", "【警告】"])
+    warning_lines: list[str] = []
+    for row in analysis.balances:
+        if row.amount < 0:
+            warning_lines.append(
+                f"负余额：{row.account} / {row.subject} / {row.currency} "
+                f"{_money(row.amount)}"
+            )
+    if analysis.transfer_mismatches:
+        warning_lines.append(
+            f"用途不一致的资产转移：{len(analysis.transfer_mismatches)} 笔，"
+            "见上方明细"
+        )
+    if warning_lines:
+        lines.extend(f"  - {line}" for line in warning_lines)
+    else:
+        lines.append("  （无）")
 
     lines.extend(
         [

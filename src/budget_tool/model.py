@@ -190,6 +190,7 @@ class FlowBookEvent:
     currency: str
     kind: str
     amount: Decimal
+    source: Source | None = None
 
 
 @dataclass(frozen=True)
@@ -201,6 +202,7 @@ class FlowEvent:
     subject: str
     currency: str
     amount: Decimal
+    source: Source | None = None
 
 
 @dataclass(frozen=True)

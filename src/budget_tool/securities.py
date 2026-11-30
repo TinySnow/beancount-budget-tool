@@ -308,10 +308,10 @@ def _apply_securities(
         fee_slices = fee.explicit or _full(config.expense_category, fee.number)
         for item, amount in zip(fee_slices, _signed(fee_slices, fee.number)):
             expenses[(item.name, fee.currency)] += amount
-            events.append(FlowEvent(transaction.date, "expense", item.name, fee.currency, amount))
+            events.append(FlowEvent(transaction.date, "expense", item.name, fee.currency, amount, transaction.source))
         for name in fee.tracking:
             tracking[(name, fee.currency)] += fee.number
-            events.append(FlowEvent(transaction.date, "tracking", name, fee.currency, fee.number))
+            events.append(FlowEvent(transaction.date, "tracking", name, fee.currency, fee.number, transaction.source))
         if fee.explicit is None:
             fee_default += fee.number
     if fee_default != 0:
@@ -322,6 +322,7 @@ def _apply_securities(
                 config.expense_category,
                 config.currency,
                 fee_default,
+                transaction.source,
             )
         )
 

@@ -185,13 +185,12 @@ def _apply(
                     config.income_category,
                     config.currency,
                     income_default,
+                    transaction.source,
                 )
             )
         return income_default, Decimal("0")
     if roots == {"Assets", "Expenses"}:
-        expense_default = _apply_expense(
-            legs, transaction.date, config, state
-        )
+        expense_default = _apply_expense(legs, transaction, config, state)
         if expense_default != 0:
             events.append(
                 FlowEvent(
@@ -200,6 +199,7 @@ def _apply(
                     config.expense_category,
                     config.currency,
                     expense_default,
+                    transaction.source,
                 )
             )
         return Decimal("0"), expense_default
@@ -207,9 +207,7 @@ def _apply(
         _apply_transfer(legs, transaction, state, config.currency)
         return Decimal("0"), Decimal("0")
     if roots in ({"Expenses", "Liabilities"}, {"Assets", "Expenses", "Liabilities"}):
-        expense_default = _apply_card_purchase(
-            legs, transaction.date, config, state
-        )
+        expense_default = _apply_card_purchase(legs, transaction, config, state)
         if expense_default != 0:
             events.append(
                 FlowEvent(
@@ -218,6 +216,7 @@ def _apply(
                     config.expense_category,
                     config.currency,
                     expense_default,
+                    transaction.source,
                 )
             )
         return Decimal("0"), expense_default
@@ -231,11 +230,12 @@ def _apply(
                     config.income_category,
                     config.currency,
                     income_default,
+                    transaction.source,
                 )
             )
         return income_default, Decimal("0")
     if roots == {"Assets", "Liabilities"}:
-        _apply_debt(legs, transaction.date, config, state)
+        _apply_debt(legs, transaction, config, state)
         return Decimal("0"), Decimal("0")
     raise RuleError(
         "SHAPE_UNSUPPORTED",

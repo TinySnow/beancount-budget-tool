@@ -71,10 +71,12 @@ def _apply_income(
 
 def _apply_expense(
     legs: list[Leg],
-    day: date,
+    transaction: Transaction,
     config,
     state: EngineState,
 ) -> Decimal:
+    day = transaction.date
+    source = transaction.source
     balances = state.balances
     actual = state.actual
     unbudgeted = state.unbudgeted
@@ -110,13 +112,13 @@ def _apply_expense(
             expenses[(item.name, expense.currency)] += amount
             if amount != 0:
                 events.append(
-                    FlowEvent(day, "expense", item.name, expense.currency, amount)
+                    FlowEvent(day, "expense", item.name, expense.currency, amount, source)
                 )
     for name in expense.tracking:
         tracking[(name, expense.currency)] += expense.number
         if expense.number != 0:
             events.append(
-                FlowEvent(day, "tracking", name, expense.currency, expense.number)
+                FlowEvent(day, "tracking", name, expense.currency, expense.number, source)
             )
 
     if expense.explicit is None:
@@ -126,12 +128,14 @@ def _apply_expense(
 
 def _apply_card_purchase(
     legs: list[Leg],
-    day: date,
+    transaction: Transaction,
     config,
     state: EngineState,
 ) -> Decimal:
     """刷卡消费：消费类别计一次，负债科目记责任；资产腿可选。"""
 
+    day = transaction.date
+    source = transaction.source
     balances = state.balances
     actual = state.actual
     unbudgeted = state.unbudgeted
@@ -169,13 +173,13 @@ def _apply_card_purchase(
                 expenses[(item.name, expense.currency)] += amount
                 if amount != 0:
                     events.append(
-                        FlowEvent(day, "expense", item.name, expense.currency, amount)
+                        FlowEvent(day, "expense", item.name, expense.currency, amount, source)
                     )
         for name in expense.tracking:
             tracking[(name, expense.currency)] += expense.number
             if expense.number != 0:
                 events.append(
-                    FlowEvent(day, "tracking", name, expense.currency, expense.number)
+                    FlowEvent(day, "tracking", name, expense.currency, expense.number, source)
                 )
         if expense.explicit is None:
             default_total += sum(_signed(expense_slices, expense.number))
@@ -194,12 +198,14 @@ def _apply_card_purchase(
 
 def _apply_debt(
     legs: list[Leg],
-    day: date,
+    transaction: Transaction,
     config,
     state: EngineState,
 ) -> None:
     """资产和负债之间：还债或借入；允许多个资产/负债腿。"""
 
+    day = transaction.date
+    source = transaction.source
     balances = state.balances
     actual = state.actual
     unbudgeted = state.unbudgeted
@@ -251,12 +257,12 @@ def _apply_debt(
             if delta > 0:
                 debt_totals["borrowed"] += delta
                 events.append(
-                    FlowEvent(day, "debt_borrowed", item.name, liability.currency, delta)
+                    FlowEvent(day, "debt_borrowed", item.name, liability.currency, delta, source)
                 )
             elif delta < 0:
                 debt_totals["repaid"] += -delta
                 events.append(
-                    FlowEvent(day, "debt_repaid", item.name, liability.currency, -delta)
+                    FlowEvent(day, "debt_repaid", item.name, liability.currency, -delta, source)
                 )
 
 
