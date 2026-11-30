@@ -1,5 +1,8 @@
 """证券买入、卖出、拆分和现金腿分配。"""
 
+from __future__ import annotations
+
+
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal

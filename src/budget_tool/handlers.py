@@ -1,5 +1,8 @@
 """按交易形态处理收入、消费、负债、资产转移和换汇。"""
 
+from __future__ import annotations
+
+
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal

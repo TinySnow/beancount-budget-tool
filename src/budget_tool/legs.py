@@ -1,5 +1,8 @@
 """分录解析、用途切片和资产腿归属规则。"""
 
+from __future__ import annotations
+
+
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal

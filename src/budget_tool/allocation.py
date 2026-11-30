@@ -1,5 +1,8 @@
 """限额与增值目标计算。"""
 
+from __future__ import annotations
+
+
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal

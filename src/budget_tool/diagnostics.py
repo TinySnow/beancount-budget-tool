@@ -1,5 +1,8 @@
 """待审诊断和期初/账户声明检查。"""
 
+from __future__ import annotations
+
+
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
