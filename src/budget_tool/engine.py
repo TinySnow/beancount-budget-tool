@@ -1522,6 +1522,48 @@ def _issue(
     )
 
 
+def _account_declaration_issues(
+    config,
+    transactions: tuple[Transaction, ...],
+    opening_actual: dict[tuple[str, str], Decimal],
+) -> tuple[Issue, ...]:
+    """特殊账户族里出现新账户时，要求先在 config 里声明。"""
+
+    def family(account: str) -> str:
+        return ":".join(account.split(":")[:3])
+
+    special_families = {
+        family(account)
+        for account, rule in config.accounts.items()
+        if rule.kind in {"flow", "securities"} or not rule.payable
+    }
+    seen: dict[str, Source] = {}
+    for transaction in transactions:
+        for posting in transaction.postings:
+            if posting.root != "Assets" or posting.account in config.accounts:
+                continue
+            if family(posting.account) in special_families:
+                seen.setdefault(posting.account, transaction.source)
+    for account, _currency in opening_actual:
+        if account not in config.accounts and family(account) in special_families:
+            seen.setdefault(account, Source(str(config.path), 0))
+    issues: list[Issue] = []
+    for account, source in sorted(seen.items()):
+        issues.append(
+            Issue(
+                code="ACCOUNT_DECLARATION_MISSING",
+                at=source,
+                problem=f"账户 `{account}` 未在 ledger.accounts 中声明",
+                evidence=f"同组账户已有 flow/securities/不可支付声明：{family(account)}",
+                fix=(
+                    f"在 `ledger.accounts.{account}` 下补 `kind`、默认 `fund` 或 `payable`"
+                ),
+                after="声明后重新运行",
+            )
+        )
+    return tuple(issues)
+
+
 def _opening_issues(
     config, opening_actual: dict[tuple[str, str], Decimal]
 ) -> tuple[Issue, ...]:
@@ -1889,6 +1931,14 @@ def compute(
     transactions = order_same_day(transactions)
     if ledger_issues:
         return _pending(config, plan, start, period_end, as_of, ledger_issues, mode)
+
+    declaration_issues = _account_declaration_issues(
+        config, transactions, opening_actual
+    )
+    if declaration_issues:
+        return _pending(
+            config, plan, start, period_end, as_of, declaration_issues, mode
+        )
 
     opening_issues = _opening_issues(config, opening_actual)
     if opening_issues:
