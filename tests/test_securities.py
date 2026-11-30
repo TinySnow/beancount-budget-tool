@@ -345,3 +345,56 @@ def test_security_sell_can_mix_funding_sources(tmp_path: Path) -> None:
     gains = {row.fund: row.amount for row in analysis.securities_realized}
     assert set(gains) == {"留存资金贷款", "投资"}
     assert sum(gains.values(), Decimal("0")) == Decimal("9.431")
+
+
+def test_no_fund_cash_leg_uses_account_default_not_largest_fund(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Cash CNY
+            2026-01-01 open Assets:Sec SEC_000001
+            2026-01-01 open Equity:Init CNY
+            2026-01-01 open Income:Gain CNY
+
+            2026-02-28 * "期初"
+              Assets:Cash 2000 CNY
+              Equity:Init -2000 CNY
+
+            2026-03-10 * "储蓄买入"
+              Assets:Sec 100 SEC_000001 {10 CNY}
+                fund: "储蓄"
+              Assets:Cash -1000 CNY
+                fund: "储蓄"
+
+            2026-03-11 * "投资买入"
+              Assets:Sec 1 SEC_000001 {11 CNY}
+                fund: "投资"
+              Assets:Cash -11 CNY
+                fund: "投资"
+
+            2026-03-20 * "默认现金腿卖出"
+              Assets:Sec -100 SEC_000001 {10 CNY} @ 10 CNY
+                fund: "储蓄"
+              Assets:Sec -1 SEC_000001 {11 CNY} @ 10 CNY
+                fund: "投资"
+              Assets:Cash 1010 CNY
+              Income:Gain 1 CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        CONFIG.replace(
+            "投资: '1000'",
+            "投资: '1000'\n        储蓄: '1000'",
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
+
+    analysis = compute(tmp_path / "config.yml", "2026-03")
+
+    assert analysis.status == "certified"
+    balances = {(row.subject, row.amount) for row in analysis.balances}
+    assert balances == {("投资", Decimal("1999"))}

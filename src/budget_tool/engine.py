@@ -894,42 +894,36 @@ def _allocate(total: Decimal, weights: list[Decimal]) -> list[Decimal]:
 def _cash_entries(
     cash_legs: list[_Leg],
     inferred: dict[str, Decimal],
+    default_fund: str | None,
 ) -> list[tuple[str, str, str, Decimal]]:
-    """把多条现金腿展开为账户/币种/用途/金额；无 fund 的腿按证券来源补。"""
+    """把现金腿展开为账户/币种/用途/金额。
 
-    residual = {fund: amount for fund, amount in inferred.items() if amount != 0}
+    显式 fund 切片优先；没写 fund 的现金腿走该现金账户的默认用途，
+    不再按“余额最大的证券来源”猜。
+    """
+
+    if default_fund is None and len(inferred) == 1:
+        default_fund = next(iter(inferred))
     entries: list[tuple[str, str, str, Decimal]] = []
-    missing: list[_Leg] = []
     for leg in cash_legs:
         amount = abs(leg.number)
-        if leg.explicit is None:
-            missing.append(leg)
+        if leg.explicit is not None:
+            if sum((item.amount for item in leg.explicit), Decimal("0")) != amount:
+                raise RuleError(
+                    "SECURITIES_AMOUNT_MISMATCH",
+                    "现金腿的用途金额合计不等于本腿金额",
+                    "检查现金腿的 fund 切片金额",
+                )
+            for item in leg.explicit:
+                entries.append((leg.account, leg.currency, item.name, item.amount))
             continue
-        if sum((item.amount for item in leg.explicit), Decimal("0")) != amount:
-            raise RuleError(
-                "SECURITIES_AMOUNT_MISMATCH",
-                "现金腿的用途金额合计不等于本腿金额",
-                "检查现金腿的 fund 切片金额",
-            )
-        for item in leg.explicit:
-            entries.append((leg.account, leg.currency, item.name, item.amount))
-            if item.name in residual:
-                residual[item.name] -= item.amount
-    for leg in missing:
-        amount = abs(leg.number)
-        choices = {fund: value for fund, value in residual.items() if value > 0}
-        if not choices:
+        if default_fund is None:
             raise RuleError(
                 "SECURITIES_FUND_MISSING",
-                "现金腿没有写 fund，且无法从证券来源推断用途",
-                "给现金腿显式写 fund 切片",
+                "现金腿没有写 fund，现金账户也没有默认 fund",
+                "给现金账户配默认 fund，或在现金腿显式写 fund 切片",
             )
-        # 显式现金腿已经锁定其他用途；无 fund 的腿整体落到剩余金额
-        # 最大的用途。几厘钱的成本/手续费拆分差不能把整数现金腿摊到
-        # 另一个用途，否则会和账本里的现金腿金额不一致。
-        fund = max(choices, key=choices.get)
-        entries.append((leg.account, leg.currency, fund, amount))
-        residual[fund] -= amount
+        entries.append((leg.account, leg.currency, default_fund, amount))
     return entries
 
 
@@ -974,6 +968,8 @@ def _apply_securities(
             "证券现金腿当前只支持同一账户、报告币种",
             "把不同账户拆成多笔",
         )
+    cash_rule = config.accounts.get(cash_legs[0].account)
+    cash_default_fund = cash_rule.fund if cash_rule is not None else None
     if any(
         leg.account != security.account
         or leg.currency != security.currency
@@ -1078,7 +1074,7 @@ def _apply_securities(
         inferred: dict[str, Decimal] = defaultdict(Decimal)
         for fund, cost, fee_part in zip(funds, costs, fee_parts):
             inferred[fund] += cost + fee_part
-        entries = _cash_entries(cash_legs, inferred)
+        entries = _cash_entries(cash_legs, inferred, cash_default_fund)
         if sum((amount for *_rest, amount in entries), Decimal("0")) != cash_out:
             raise RuleError(
                 "SECURITIES_AMOUNT_MISMATCH",
@@ -1173,7 +1169,7 @@ def _apply_securities(
     inferred: dict[str, Decimal] = defaultdict(Decimal)
     for fund, amount in zip(funds, net_parts):
         inferred[fund] += amount
-    entries = _cash_entries(cash_legs, inferred)
+    entries = _cash_entries(cash_legs, inferred, cash_default_fund)
     if sum((amount for *_rest, amount in entries), Decimal("0")) != cash_in:
         raise RuleError(
             "SECURITIES_AMOUNT_MISMATCH",
