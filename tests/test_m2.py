@@ -233,6 +233,7 @@ def test_example_16_opening_and_month_key_only(tmp_path: Path) -> None:
           Expenses:Consume:生活 200 CNY
             budget: "生活开销"
           Assets:Bank:Daily -200 CNY
+            fund: "生活费"
         """,
         config=BASE_CONFIG.replace("2026-10-01", "2026-01-01").replace(
             "expense_purpose: 待支出资金", "expense_purpose: 生活费"

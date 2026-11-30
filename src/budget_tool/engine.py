@@ -231,25 +231,27 @@ def _apply_asset(
     actual[(leg.account, leg.currency)] += leg.number
 
 
-def _income_asset_slices(
+def _asset_slices_with_owner(
     asset: _Leg,
     config,
     balances: dict[tuple[str, str, str], Decimal],
+    kind: str,
 ) -> tuple[Slice, ...]:
-    """收入资产腿的用途：多用途账户必须显式写 fund。"""
+    """资产腿用途：多用途账户必须显式写 fund，单用途可继承。"""
 
     if asset.explicit is not None:
         return asset.explicit
+    rule = config.accounts.get(asset.account)
+    if rule is not None and not rule.payable:
+        return _full(_account_default(config, asset.account, kind), asset.number)
     subjects = _nonzero_subjects(balances, asset.account, asset.currency)
     if len(subjects) > 1:
         raise RuleError(
             "FUND_SOURCE_AMBIGUOUS",
-            f"多用途账户 `{asset.account}` 的收入资产腿没有写 fund",
-            "在收入资产腿下补 fund，明确这笔收入归哪个用途",
+            f"多用途账户 `{asset.account}` 的资产腿没有写 fund",
+            "在资产腿下补 fund，明确这笔资金归哪个用途",
         )
-    if len(subjects) == 1:
-        return _full(subjects[0], asset.number)
-    return _full(_account_default(config, asset.account, "income"), asset.number)
+    return _full(_account_default(config, asset.account, kind), asset.number)
 
 
 def _apply_income(
@@ -272,7 +274,7 @@ def _apply_income(
         raise RuleError("NOT_BALANCED", "交易金额合计不为零", "检查金额，保持复式记账平衡")
 
     for asset in assets:
-        asset_slices = _income_asset_slices(asset, config, balances)
+        asset_slices = _asset_slices_with_owner(asset, config, balances, "income")
         _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
     income_slices = income.explicit or _full(config.income_category, income.number)
     if income.explicit is None:
@@ -305,9 +307,7 @@ def _apply_expense(
         raise RuleError("NOT_BALANCED", "交易金额合计不为零", "检查金额，保持复式记账平衡")
 
     for asset in assets:
-        asset_slices = asset.explicit or _full(
-            _account_default(config, asset.account, "expense"), asset.number
-        )
+        asset_slices = _asset_slices_with_owner(asset, config, balances, "expense")
         _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
         for item, amount in zip(asset_slices, _signed(asset_slices, asset.number)):
             if not _is_boundary((item,)):
@@ -494,17 +494,7 @@ def _apply_income_liability(
 
     default_income = Decimal("0")
     for asset in assets:
-        if asset.explicit is None:
-            rule = config.accounts.get(asset.account)
-            if rule is None or not (rule.fund or rule.dibs):
-                raise RuleError(
-                    "MIXED_ASSET_FUND",
-                    "资产 + 收入 + 负债的交易里，资产腿没有写 fund，账户也没有默认用途",
-                    f"在 {asset.account} 的资产腿下补 fund，或给这个账户配默认用途",
-                )
-        asset_slices = asset.explicit or _full(
-            _account_default(config, asset.account, "income"), asset.number
-        )
+        asset_slices = _asset_slices_with_owner(asset, config, balances, "income")
         _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
 
     for income in incomes:
