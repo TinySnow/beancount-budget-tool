@@ -176,7 +176,7 @@ def _apply(
     if any(_account_kind(config, leg.account) == "securities" for leg in legs):
         return _apply_securities(legs, transaction, config, state)
     if roots == {"Assets", "Income"}:
-        income_default = _apply_income(legs, config, state)
+        income_default = _apply_income(legs, transaction, config, state)
         if income_default != 0:
             events.append(
                 FlowEvent(

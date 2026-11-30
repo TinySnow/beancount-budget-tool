@@ -181,6 +181,7 @@ def _render_report(analysis: Analysis) -> str:
 
     lines.extend(["", "【本期流量】"])
     event_labels = {
+        "income": "收入",
         "income_default": "默认收入",
         "expense_default": "默认消费",
         "expense": "消费",
@@ -192,6 +193,7 @@ def _render_report(analysis: Analysis) -> str:
         event
         for event in analysis.events
         if analysis.period_start <= event.date <= analysis.as_of
+        and event.kind not in {"income_default", "expense_default"}
     ]
     if period_events:
         event_rows = [
@@ -390,18 +392,60 @@ def _render_report(analysis: Analysis) -> str:
         else ["  （无）"]
     )
 
+    income_title = (
+        "【本期收入（发薪周期）】"
+        if analysis.mode == "salary"
+        else "【本期收入（自然月）】"
+    )
+    income_by: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for event in analysis.events:
+        if event.kind == "income" and analysis.period_start <= event.date <= analysis.as_of:
+            income_by[(event.currency, event.subject)] += event.amount
+    lines.extend(["", income_title])
+    income_rows = [
+        (currency, subject, _money(amount))
+        for (currency, subject), amount in sorted(income_by.items())
+        if amount != 0
+    ]
+    lines.extend(
+        _table(("币种", "收入类别", "金额"), income_rows)
+        if income_rows
+        else ["  （无）"]
+    )
+
     expense_title = (
         "【本期消费（发薪周期）】"
         if analysis.mode == "salary"
         else "【本期消费（自然月）】"
     )
     lines.extend(["", expense_title])
+    expense_totals: dict[str, Decimal] = defaultdict(Decimal)
+    for row in analysis.expenses:
+        expense_totals[row.currency] += row.amount
     expense_rows = [
-        (row.subject, row.currency, _money(row.amount)) for row in analysis.expenses
+        (
+            row.currency,
+            row.subject,
+            _money(row.amount),
+            "—"
+            if expense_totals[row.currency] == 0
+            else f"{row.amount / expense_totals[row.currency] * 100:.1f}%",
+        )
+        for row in analysis.expenses
     ]
     lines.extend(
-        _table(("类别", "币种", "金额"), expense_rows) if expense_rows else ["  （无）"]
+        _table(("币种", "类别", "金额", "占比"), expense_rows)
+        if expense_rows
+        else ["  （无）"]
     )
+    if expense_totals:
+        lines.append(
+            "  合计："
+            + "；".join(
+                f"{currency} {_money(amount)}"
+                for currency, amount in sorted(expense_totals.items())
+            )
+        )
 
     lines.extend(["", "【追踪专题】"])
     tracking_rows = [

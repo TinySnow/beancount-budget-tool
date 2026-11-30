@@ -42,12 +42,16 @@ def _apply_asset(
 
 def _apply_income(
     legs: list[Leg],
+    transaction: Transaction,
     config,
     state: EngineState,
 ) -> Decimal:
+    day = transaction.date
+    source = transaction.source
     balances = state.balances
     actual = state.actual
     unbudgeted = state.unbudgeted
+    events = state.events
     assets = [leg for leg in legs if leg.root == "Assets"]
     incomes = [leg for leg in legs if leg.root == "Income"]
     if not assets or len(incomes) != 1:
@@ -64,6 +68,13 @@ def _apply_income(
         asset_slices = _asset_slices_with_owner(asset, config, balances, "income")
         _apply_asset(asset, asset_slices, state)
     income_slices = income.explicit or _full(config.income_category, income.number)
+    if not _is_boundary(income_slices):
+        for item in income_slices:
+            amount = item.amount
+            if amount != 0:
+                events.append(
+                    FlowEvent(day, "income", item.name, income.currency, amount, source)
+                )
     if income.explicit is None:
         return -sum(_signed(income_slices, income.number))
     return Decimal("0")
