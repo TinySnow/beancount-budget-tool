@@ -2,7 +2,7 @@
 
 从 Beancount 账本核对预算用途、消费类别和可花金额，并生成预算报告。
 
-当前阶段：**里程碑 4e（v6 月度对比）**。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分，以及只读 TUI、账本热更新、JSON 导出和 v6 月度对比；查询界面还没做。现金流量表等以后再说。
+当前阶段：**里程碑 5a（补标签与逐月认证）**。2026-01 到 2026-06 已认证；2026-07 到 09 待补。2023-08 到 2026-06 共 35 个月，与 v6 的规范化对比全部一致。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分，以及只读 TUI、账本热更新、JSON 导出和 v6 月度对比。查询界面、报告完整化和 2026-07 到 09 的标签还没做。
 
 ## 可执行文件
 
@@ -14,9 +14,9 @@ GitHub Actions 会在每次 push 时构建独立可执行文件：
 Windows 示例：
 
 ```powershell
-.\budget-tool.exe report --config .\config.yml --month 2025-11
-.\budget-tool.exe issues --config .\config.yml --month 2025-12
-.\budget-tool.exe tui --config .\config.yml --month 2025-11
+.\budget-tool.exe report --config .\config.yml --month 2026-06
+.\budget-tool.exe issues --config .\config.yml --month 2026-06
+.\budget-tool.exe tui --config .\config.yml --month 2026-06
 ```
 
 TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
@@ -39,7 +39,7 @@ TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
 
 程序不保存审批状态、数据库、中间账本，也不生成需要用户维护的中间文件。除用户显式要求的导出外，不写文件。
 
-## 当前实现（里程碑 4e）
+## 当前实现（里程碑 5a）
 
 支持：
 
@@ -63,27 +63,31 @@ TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
 - 支付宝基金全部按 `kind: flow` 处理；
 - 非报告币种按原币记录和列示，CNY 目标只算 CNY；
 - 同币种外币消费/负债/转账、同用途 CNY ↔ 外币购汇；
-- 逐月对账推进到 2025-09；
+- 逐月对账推进到 2026-06；2023-08 到 2026-06 共 35 个月与 v6 对比全部 ok；
 - 证券买入/持有：`kind: securities`、成本、数量、手续费、按成本持仓表；
 - 证券卖出：多批次成本、已实现盈亏、卖出所得按 fund 切片；
 - 逆回购到期、份额拆分；银证转账复用普通资产转移；
 - `budget-tool tui`：月报、待审清单、账本/配置热更新；
 - `budget-tool issues`：直接输出待审文件和行号，巡检模式会继续扫完全部交易；
 - `budget-tool export`：导出稳定 JSON；
-- `budget-tool compare`：把新工具和 v6 的月度 JSON 做规范化对比。
+- `budget-tool compare`：把新工具和 v6 的月度 JSON 做规范化对比；
+- 多用途资产腿必须显式 fund，否则报 `FUND_SOURCE_AMBIGUOUS`；
+- 特殊账户族里的新账户必须先声明，否则报 `ACCOUNT_DECLARATION_MISSING`；
+- 待审余额只列非零科目；
+- 完成结构重构：`legs.py`、`handlers.py`、`securities.py`、`state.py`、`allocation.py`、`diagnostics.py` 分工。
 
-还没做：2023-07 初始化、查询界面。
+还没做：2023-07 初始化、查询界面、报告完整化。
 
 ```bash
 python3.14 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/budget-tool report --config examples/example_01/config.yml --month 2026-10
 .venv/bin/budget-tool report --config real/config.yml --cycle 2023-08-14
-.venv/bin/budget-tool issues --config real/config.yml --month 2025-12
-.venv/bin/budget-tool tui --config real/config.yml --month 2025-11
-.venv/bin/budget-tool export --config real/config.yml --month 2025-11
+.venv/bin/budget-tool issues --config real/config.yml --month 2026-06
+.venv/bin/budget-tool tui --config real/config.yml --month 2026-06
+.venv/bin/budget-tool export --config real/config.yml --month 2026-06
 .venv/bin/budget-tool compare --config real/config.yml --v6-dir /tmp/v6-json \
-  --from 2023-08 --to 2026-01
+  --from 2023-08 --to 2026-06
 .venv/bin/pytest -q
 ```
 
@@ -107,7 +111,7 @@ K-1 只支持同用途、等额、两腿的申购/赎回；跨用途和收益/�
 4. 无法唯一确定就整体待审，不猜默认值。
 5. 小步迭代：每个里程碑只做声明的功能，先写用例，再写实现。
 
-## 目录（计划）
+## 目录
 
 ```text
 beancount-budget/
@@ -116,13 +120,16 @@ beancount-budget/
 ├── docs/
 │   ├── 决策记录.md
 │   ├── 架构概要.md
-│   └── 路线图.md
+│   ├── 路线图.md
+│   └── 真实账本试跑.md
 ├── src/budget_tool/
-│   ├── 输入层：config.py plan.py tags.py ledger.py yaml_strict.py
-│   ├── 规则层：resolve.py book.py securities.py periods.py
-│   ├── 投影层：report.py query.py suggest.py
+│   ├── 输入层：ledger.py config.py plan.py tags.py yaml_strict.py
+│   ├── 规则层：legs.py flow.py periods.py
+│   ├── 交易层：handlers.py securities.py
+│   ├── 计算辅助：state.py allocation.py diagnostics.py
 │   ├── 编排层：engine.py
-│   └── 入口层：cli.py tui/
+│   ├── 呈现层：report.py audit.py export.py compare.py
+│   └── 入口层：cli.py tui.py
 └── tests/
 ```
 
