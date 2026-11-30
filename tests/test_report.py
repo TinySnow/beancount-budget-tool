@@ -58,6 +58,8 @@ report:
 
     text = render(compute(tmp_path / "config.yml", "2026-03"))
 
+    assert "【总览】" in text
+    assert "收支净额（CNY）" in text
     assert "【本期流量汇总】" in text
     assert "【本期流量】" in text
     assert "【本期收入（自然月）】" in text

@@ -87,6 +87,76 @@ def _render_report(analysis: Analysis) -> str:
         )
     lines = [header, ""]
 
+    currency = config.currency
+    purpose_total = sum(
+        (row.amount for row in analysis.balances if row.currency == currency),
+        Decimal("0"),
+    )
+    unbudgeted_total = sum(
+        (row.amount for row in analysis.unbudgeted if row.currency == currency),
+        Decimal("0"),
+    )
+    debt_total = sum(
+        (row.amount for row in analysis.debts if row.currency == currency),
+        Decimal("0"),
+    )
+    security_total = sum(
+        (row.cost for row in analysis.securities if row.currency == currency),
+        Decimal("0"),
+    )
+    flow_total = sum(
+        (row.amount for row in analysis.flow_books if row.currency == currency),
+        Decimal("0"),
+    )
+    income_total = sum(
+        (
+            event.amount
+            for event in analysis.events
+            if event.kind == "income"
+            and event.currency == currency
+            and analysis.period_start <= event.date <= analysis.as_of
+        ),
+        Decimal("0"),
+    )
+    expense_total = sum(
+        (
+            event.amount
+            for event in analysis.events
+            if event.kind == "expense"
+            and event.currency == currency
+            and analysis.period_start <= event.date <= analysis.as_of
+        ),
+        Decimal("0"),
+    )
+    negative_count = sum(
+        1 for row in analysis.balances if row.amount < 0
+    )
+    limit_warning_count = sum(
+        1
+        for row in analysis.limits
+        if row.overspend or row.cash_shortfall
+    )
+    warning_count = (
+        negative_count
+        + limit_warning_count
+        + len(analysis.transfer_mismatches)
+    )
+    lines.extend(
+        [
+            "【总览】",
+            f"  用途余额合计（{currency}）：{_money(purpose_total)}",
+            f"  预算外余额（{currency}）：{_money(unbudgeted_total)}",
+            f"  负债余额（{currency}）：{_money(debt_total)}",
+            f"  证券持仓成本（{currency}）：{_money(security_total)}",
+            f"  流水账面（{currency}）：{_money(flow_total)}",
+            f"  本期收入（{currency}）：{_money(income_total)}",
+            f"  本期消费（{currency}）：{_money(expense_total)}",
+            f"  收支净额（{currency}）：{_money(income_total - expense_total)}",
+            f"  警告：{warning_count} 项",
+            "",
+        ]
+    )
+
     if analysis.cap is None:
         lines.append("【限额目标】")
         lines.append("  周期未开始（budget.yml 里还没有 YYYY-MM-DD 周期键）")
