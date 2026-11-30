@@ -237,6 +237,47 @@ def _render_report(analysis: Analysis) -> str:
         else ["  （无）"]
     )
 
+    lines.extend(["", "【外币分区（原币）】"])
+    foreign_rows: list[tuple[str, str, str, str, str]] = []
+    currency = config.currency
+    for row in analysis.balances:
+        if row.currency != currency:
+            foreign_rows.append(
+                ("余额", row.account, row.subject, row.currency, _money(row.amount))
+            )
+    for row in analysis.expenses:
+        if row.currency != currency:
+            foreign_rows.append(
+                ("消费", "—", row.subject, row.currency, _money(row.amount))
+            )
+    for row in analysis.tracking:
+        if row.currency != currency:
+            foreign_rows.append(
+                ("追踪专题", "—", row.name, row.currency, _money(row.amount))
+            )
+    for row in analysis.debts:
+        if row.currency != currency:
+            foreign_rows.append(
+                ("负债", "—", row.subject, row.currency, _money(row.amount))
+            )
+    for row in analysis.flow_books:
+        if row.currency != currency:
+            foreign_rows.append(
+                ("流水账面", row.account, row.subject, row.currency, _money(row.amount))
+            )
+    for row in analysis.unbudgeted:
+        if row.currency != currency:
+            foreign_rows.append(
+                ("预算外", row.account, "—", row.currency, _money(row.amount))
+            )
+    if foreign_rows:
+        lines.extend(
+            _table(("类型", "账户/科目", "用途/类别", "币种", "金额"), foreign_rows)
+        )
+        lines.append("  注：外币按原币列示，不折算为报告币种，不参与 CNY 目标。")
+    else:
+        lines.append("  （无）")
+
     lines.extend(["", "【证券持仓（按成本）】"])
     if analysis.securities:
         security_rows = [
@@ -326,12 +367,13 @@ def _render_report(analysis: Analysis) -> str:
                 _money(row.amount),
                 "，".join(f"{item.name} {_money(item.amount)}" for item in row.from_slices),
                 "，".join(f"{item.name} {_money(item.amount)}" for item in row.to_slices),
+                str(row.source),
             )
             for row in analysis.transfer_mismatches
         ]
         lines.extend(
             _table(
-                ("日期", "币种", "转出账户", "转入账户", "金额", "转出用途", "转入用途"),
+                ("日期", "币种", "转出账户", "转入账户", "金额", "转出用途", "转入用途", "来源"),
                 mismatch_rows,
             )
         )
@@ -396,6 +438,11 @@ def _render_report(analysis: Analysis) -> str:
                 f"负余额：{row.account} / {row.subject} / {row.currency} "
                 f"{_money(row.amount)}"
             )
+    for row in analysis.limits:
+        if row.overspend:
+            warning_lines.append(f"限额超支：{row.subject} {_money(row.overspend)}")
+        if row.cash_shortfall:
+            warning_lines.append(f"现金缺口：{row.subject} {_money(row.cash_shortfall)}")
     if analysis.transfer_mismatches:
         warning_lines.append(
             f"用途不一致的资产转移：{len(analysis.transfer_mismatches)} 笔，"

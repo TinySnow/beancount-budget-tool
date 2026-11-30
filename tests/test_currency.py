@@ -103,4 +103,6 @@ def test_foreign_expense_is_listed_in_original_currency(tmp_path: Path) -> None:
     assert analysis.expense_default == Decimal("0")
     text = render(analysis)
     assert "生活开销  JPY" in text
+    assert "【外币分区（原币）】" in text
+    assert "1000.00" in text
     assert "还债：0.00 CNY" in text
