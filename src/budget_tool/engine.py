@@ -873,6 +873,24 @@ def _apply_security_split(
     return Decimal("0"), Decimal("0")
 
 
+def _allocate(total: Decimal, weights: list[Decimal]) -> list[Decimal]:
+    """按权重拆分金额；最后一份吃余数，保证合计精确。"""
+
+    if not weights:
+        return []
+    weight_total = sum(weights, Decimal("0"))
+    if weight_total == 0:
+        return [total, *([Decimal("0")] * (len(weights) - 1))]
+    parts: list[Decimal] = []
+    remaining = total
+    for weight in weights[:-1]:
+        part = (total * weight / weight_total).quantize(Decimal("0.00000001"))
+        parts.append(part)
+        remaining -= part
+    parts.append(remaining)
+    return parts
+
+
 def _apply_securities(
     legs: list[_Leg],
     transaction: Transaction,
@@ -886,7 +904,7 @@ def _apply_securities(
     holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]],
     realized: dict[tuple[str, str, str, str], Decimal],
 ) -> tuple[Decimal, Decimal]:
-    """证券买入/卖出：按成本记持仓，卖出盈亏走 Income。"""
+    """证券买入/卖出：按成本记持仓，支持同一笔交易混合资金来源。"""
 
     security_legs = [leg for leg in legs if _account_kind(config, leg.account) == "securities"]
     cash_legs = [
@@ -952,15 +970,7 @@ def _apply_securities(
             "证券分录没有报告币种成本",
             "每条证券腿都写 `{成本价 CNY}`",
         )
-
-    fund = _security_fund(config, security)
-    if any(_security_fund(config, leg) != fund for leg in security_legs):
-        raise RuleError(
-            "SECURITIES_FUND_MISMATCH",
-            "同一笔证券交易的证券腿用途不一致",
-            "所有证券腿写成同一个 fund",
-        )
-
+    funds = [_security_fund(config, leg) for leg in security_legs]
     prices = {leg.price_number for leg in security_legs if leg.price_number is not None}
     if len(prices) > 1:
         raise RuleError(
@@ -1005,50 +1015,50 @@ def _apply_securities(
             )
         )
 
-    total_quantity = sum((abs(leg.number) for leg in security_legs), Decimal("0"))
-    total_cost = sum(
-        (leg.cost_number * abs(leg.number) for leg in security_legs),
-        Decimal("0"),
-    )
-    cash_in = cash.number
-    cash_out = -cash.number
+    quantities = [abs(leg.number) for leg in security_legs]
+    costs = [leg.cost_number * quantity for leg, quantity in zip(security_legs, quantities)]
+    total_cost = sum(costs, Decimal("0"))
 
     if direction:
-        if cash.explicit is not None:
-            if len(cash.explicit) != 1 or cash.explicit[0].name != fund:
-                raise RuleError(
-                    "SECURITIES_FUND_MISMATCH",
-                    "证券腿和现金腿的用途不一致",
-                    f"现金腿写成 `{fund}`",
-                )
-        else:
-            cash_rule = config.accounts.get(cash.account)
-            cash_fund = (
-                (cash_rule.fund or cash_rule.debs) if cash_rule is not None else None
+        if cash.number >= 0:
+            raise RuleError(
+                "SECURITIES_AMOUNT_MISMATCH",
+                "证券买入的现金腿必须是流出",
+                "检查现金腿方向",
             )
-            if cash_fund != fund:
-                raise RuleError(
-                    "SECURITIES_FUND_MISMATCH",
-                    "证券腿和现金腿的用途不一致",
-                    f"两边都写成 `{fund}`，或先做用途划拨",
-                )
+        cash_out = -cash.number
         if cash_out != total_cost + fee_total:
             raise RuleError(
                 "SECURITIES_AMOUNT_MISMATCH",
                 "证券现金支出和成本+手续费不相等",
                 f"现金支出 {cash_out}，成本 {total_cost}，手续费 {fee_total}",
             )
-        current = balances.get((cash.account, fund, cash.currency), Decimal("0"))
-        if current + cash.number < 0:
+        fee_parts = _allocate(fee_total, costs)
+        inferred = [
+            Slice(fund, cost + fee_part)
+            for fund, cost, fee_part in zip(funds, costs, fee_parts)
+        ]
+        cash_slices = tuple(cash.explicit) if cash.explicit is not None else tuple(inferred)
+        if sum((item.amount for item in cash_slices), Decimal("0")) != cash_out:
             raise RuleError(
-                "VOLUNTARY_NEGATIVE",
-                f"买入后 `{fund}` 余额会变成负数",
-                f"先补足 `{cash.account}` 的 `{fund}`，或少买一点",
+                "SECURITIES_AMOUNT_MISMATCH",
+                "买入现金腿的用途金额合计不等于现金支出",
+                "检查现金腿的 fund 切片金额",
             )
-        _add(balances, cash.account, fund, cash.currency, cash.number)
-        actual[(cash.account, cash.currency)] += cash.number
-        allocation_events.append((transaction.date, fund, cash.currency, -cash.number))
-        for leg in security_legs:
+        for item in cash_slices:
+            current = balances.get((cash.account, item.name, cash.currency), Decimal("0"))
+            if current - item.amount < 0:
+                raise RuleError(
+                    "VOLUNTARY_NEGATIVE",
+                    f"买入后 `{item.name}` 余额会变成负数",
+                    f"先补足 `{cash.account}` 的 `{item.name}`，或少买一点",
+                )
+            _add(balances, cash.account, item.name, cash.currency, -item.amount)
+            actual[(cash.account, cash.currency)] -= item.amount
+            allocation_events.append(
+                (transaction.date, item.name, cash.currency, item.amount)
+            )
+        for leg, fund, quantity, cost in zip(security_legs, funds, quantities, costs):
             key = (
                 leg.account,
                 leg.currency,
@@ -1057,29 +1067,47 @@ def _apply_securities(
                 leg.cost_date or transaction.date,
                 leg.cost_number,
             )
-            quantity = abs(leg.number)
-            cost = leg.cost_number * quantity
             old_quantity, old_cost = holdings.get(key, (Decimal("0"), Decimal("0")))
             holdings[key] = (old_quantity + quantity, old_cost + cost)
         return Decimal("0"), fee_default
 
-    # 卖出：支持一笔交易里多个成本批次。
-    proceeds = price * total_quantity if price is not None else cash_in + fee_total
-    if cash_in != proceeds - fee_total:
+    if cash.number <= 0:
         raise RuleError(
             "SECURITIES_AMOUNT_MISMATCH",
-            "证券现金流入和成交价-手续费不相等",
-            f"现金流入 {cash_in}，成交 {proceeds}，手续费 {fee_total}",
+            "证券卖出的现金腿必须是流入",
+            "检查现金腿方向",
         )
+    cash_in = cash.number
+    if price is not None:
+        proceeds_parts = [price * quantity for quantity in quantities]
+        total_proceeds = sum(proceeds_parts, Decimal("0"))
+        if cash_in != total_proceeds - fee_total:
+            raise RuleError(
+                "SECURITIES_AMOUNT_MISMATCH",
+                "证券现金流入和成交价-手续费不相等",
+                f"现金流入 {cash_in}，成交 {total_proceeds}，手续费 {fee_total}",
+            )
+        fee_parts = _allocate(fee_total, proceeds_parts)
+        net_parts = [
+            proceeds - fee_part
+            for proceeds, fee_part in zip(proceeds_parts, fee_parts)
+        ]
+    else:
+        total_proceeds = cash_in + fee_total
+        proceeds_parts = _allocate(total_proceeds, quantities)
+        fee_parts = _allocate(fee_total, quantities)
+        net_parts = _allocate(total_proceeds - fee_total, quantities)
+
     income_total = sum((income.number for income in income_legs), Decimal("0"))
     gain = -income_total
-    if gain != proceeds - total_cost:
+    if gain != total_proceeds - total_cost:
         raise RuleError(
             "SECURITIES_GAIN_MISMATCH",
             "证券已实现盈亏和成交价-成本不相等",
-            f"收益 {gain}，成交 {proceeds}，成本 {total_cost}",
+            f"收益 {gain}，成交 {total_proceeds}，成本 {total_cost}",
         )
-    for leg in security_legs:
+
+    for leg, fund, quantity, cost in zip(security_legs, funds, quantities, costs):
         key = (
             leg.account,
             leg.currency,
@@ -1088,17 +1116,13 @@ def _apply_securities(
             leg.cost_date or transaction.date,
             leg.cost_number,
         )
-        quantity = abs(leg.number)
-        cost = leg.cost_number * quantity
         old_quantity, old_cost = holdings.get(key, (Decimal("0"), Decimal("0")))
         if old_quantity < quantity:
             raise RuleError(
                 "SECURITIES_LOT_MISSING",
                 "卖出的成本批次不存在或数量不足",
                 f"检查 {leg.currency} 的成本日期/成本价是否和买入一致",
-                details=_security_lot_details(
-                    holdings, leg.account, leg.currency
-                ),
+                details=_security_lot_details(holdings, leg.account, leg.currency),
             )
         new_quantity = old_quantity - quantity
         if new_quantity == 0:
@@ -1109,11 +1133,9 @@ def _apply_securities(
     if cash.explicit is not None:
         cash_slices = tuple(cash.explicit)
     else:
-        cash_rule = config.accounts.get(cash.account)
-        cash_fund = (
-            (cash_rule.fund or cash_rule.dibs) if cash_rule is not None else None
-        ) or fund
-        cash_slices = (Slice(cash_fund, cash_in),)
+        cash_slices = tuple(
+            Slice(fund, amount) for fund, amount in zip(funds, net_parts)
+        )
     if sum((item.amount for item in cash_slices), Decimal("0")) != cash_in:
         raise RuleError(
             "SECURITIES_AMOUNT_MISMATCH",
@@ -1127,8 +1149,12 @@ def _apply_securities(
             (transaction.date, item.name, cash.currency, -item.amount)
         )
 
-    key = (security.account, security.currency, fund, config.currency)
-    realized[key] = realized.get(key, Decimal("0")) + gain
+    for leg, fund, proceeds, cost in zip(
+        security_legs, funds, proceeds_parts, costs
+    ):
+        leg_gain = proceeds - cost
+        key = (leg.account, leg.currency, fund, config.currency)
+        realized[key] = realized.get(key, Decimal("0")) + leg_gain
     return Decimal("0"), fee_default
 
 def _apply_pad(

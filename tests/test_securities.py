@@ -278,3 +278,68 @@ def test_security_sell_can_contain_multiple_cost_lots(tmp_path: Path) -> None:
     assert analysis.status == "certified"
     assert analysis.securities == ()
     assert analysis.securities_realized[0].amount == Decimal("0")
+
+
+def test_security_sell_can_mix_funding_sources(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Cash CNY
+            2026-01-01 open Assets:Sec SEC_164701
+            2026-01-01 open Equity:Init CNY
+            2026-01-01 open Expenses:Fee CNY
+            2026-01-01 open Income:Gain CNY
+
+            2026-02-28 * "期初"
+              Assets:Cash 2000 CNY
+              Equity:Init -2000 CNY
+
+            2026-03-10 * "贷款买入"
+              Assets:Sec 538 SEC_164701 {1.842 CNY}
+                fund: "留存资金贷款"
+              Assets:Cash -990.996 CNY
+                fund: "留存资金贷款"
+
+            2026-03-11 * "投资买入1"
+              Assets:Sec 5 SEC_164701 {1.857 CNY}
+                fund: "投资"
+              Assets:Cash -9.285 CNY
+                fund: "投资"
+
+            2026-03-12 * "投资买入2"
+              Assets:Sec 5 SEC_164701 {1.804 CNY}
+                fund: "投资"
+              Assets:Cash -9.02 CNY
+                fund: "投资"
+
+            2026-03-20 * "混合资金卖出"
+              Assets:Sec -538 SEC_164701 {1.842 CNY} @ 1.859 CNY
+                fund: "留存资金贷款"
+              Assets:Sec -5 SEC_164701 {1.857 CNY} @ 1.859 CNY
+                fund: "投资"
+              Assets:Sec -5 SEC_164701 {1.804 CNY} @ 1.859 CNY
+                fund: "投资"
+              Assets:Cash 1018.63 CNY
+              Expenses:Fee 0.102 CNY
+              Income:Gain -9.431 CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        CONFIG.replace(
+            "投资: '1000'",
+            "投资: '1000'\n        留存资金贷款: '1000'",
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text(BUDGET, encoding="utf-8")
+
+    analysis = compute(tmp_path / "config.yml", "2026-03")
+
+    assert analysis.status == "certified"
+    assert analysis.securities == ()
+    gains = {row.fund: row.amount for row in analysis.securities_realized}
+    assert set(gains) == {"留存资金贷款", "投资"}
+    assert sum(gains.values(), Decimal("0")) == Decimal("9.431")
