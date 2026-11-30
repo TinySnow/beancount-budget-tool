@@ -179,6 +179,30 @@ def _render_report(analysis: Analysis) -> str:
     else:
         lines.append("  （没有设增值目标的科目）")
 
+    lines.extend(["", "【本期流量汇总】"])
+    event_labels = {
+        "income": "收入",
+        "expense": "消费",
+        "tracking": "追踪专题",
+        "debt_borrowed": "借入",
+        "debt_repaid": "还债",
+    }
+    summary: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for event in analysis.events:
+        if analysis.period_start <= event.date <= analysis.as_of:
+            if event.kind in event_labels:
+                summary[(event.kind, event.currency)] += event.amount
+    summary_rows = [
+        (event_labels[kind], currency, _money(amount))
+        for (kind, currency), amount in sorted(summary.items())
+        if amount != 0
+    ]
+    lines.extend(
+        _table(("类型", "币种", "金额"), summary_rows)
+        if summary_rows
+        else ["  （无）"]
+    )
+
     lines.extend(["", "【本期流量】"])
     event_labels = {
         "income": "收入",
