@@ -231,6 +231,27 @@ def _apply_asset(
     actual[(leg.account, leg.currency)] += leg.number
 
 
+def _income_asset_slices(
+    asset: _Leg,
+    config,
+    balances: dict[tuple[str, str, str], Decimal],
+) -> tuple[Slice, ...]:
+    """收入资产腿的用途：多用途账户必须显式写 fund。"""
+
+    if asset.explicit is not None:
+        return asset.explicit
+    subjects = _nonzero_subjects(balances, asset.account, asset.currency)
+    if len(subjects) > 1:
+        raise RuleError(
+            "FUND_SOURCE_AMBIGUOUS",
+            f"多用途账户 `{asset.account}` 的收入资产腿没有写 fund",
+            "在收入资产腿下补 fund，明确这笔收入归哪个用途",
+        )
+    if len(subjects) == 1:
+        return _full(subjects[0], asset.number)
+    return _full(_account_default(config, asset.account, "income"), asset.number)
+
+
 def _apply_income(
     legs: list[_Leg],
     config,
@@ -251,9 +272,7 @@ def _apply_income(
         raise RuleError("NOT_BALANCED", "交易金额合计不为零", "检查金额，保持复式记账平衡")
 
     for asset in assets:
-        asset_slices = asset.explicit or _full(
-            _account_default(config, asset.account, "income"), asset.number
-        )
+        asset_slices = _income_asset_slices(asset, config, balances)
         _apply_asset(asset, asset_slices, balances, actual, unbudgeted)
     income_slices = income.explicit or _full(config.income_category, income.number)
     if income.explicit is None:

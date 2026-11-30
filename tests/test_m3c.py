@@ -210,3 +210,57 @@ report:
     assert [(row.account, row.subject, row.amount) for row in analysis.balances] == [
         ("Assets:Wallet", "自由资金", Decimal("71.31"))
     ]
+
+
+def test_multipurpose_income_asset_requires_explicit_fund(tmp_path: Path) -> None:
+    ledger = """\
+    option "operating_currency" "CNY"
+    2026-01-01 open Assets:Cash CNY
+    2026-01-01 open Equity:Init CNY
+    2026-01-01 open Income:Other CNY
+
+    2026-02-28 * "期初"
+      Assets:Cash 200 CNY
+      Equity:Init -200 CNY
+
+    2026-03-10 * "收入"
+      Assets:Cash 50 CNY
+      Income:Other -50 CNY
+    """
+    config = _write(
+        tmp_path,
+        ledger,
+        opening="Assets:Cash:\n  CNY:\n    自由资金: '100'\n    生活费: '100'",
+    )
+
+    analysis = compute(config, "2026-03")
+
+    assert analysis.status == "pending"
+    assert analysis.issues[0].code == "FUND_SOURCE_AMBIGUOUS"
+
+
+def test_multipurpose_income_with_explicit_fund_is_certified(tmp_path: Path) -> None:
+    ledger = """\
+    option "operating_currency" "CNY"
+    2026-01-01 open Assets:Cash CNY
+    2026-01-01 open Equity:Init CNY
+    2026-01-01 open Income:Other CNY
+
+    2026-02-28 * "期初"
+      Assets:Cash 200 CNY
+      Equity:Init -200 CNY
+
+    2026-03-10 * "收入"
+      Assets:Cash 50 CNY
+        fund: "自由资金"
+      Income:Other -50 CNY
+    """
+    config = _write(
+        tmp_path,
+        ledger,
+        opening="Assets:Cash:\n  CNY:\n    自由资金: '100'\n    生活费: '100'",
+    )
+
+    analysis = compute(config, "2026-03")
+
+    assert analysis.status == "certified"
