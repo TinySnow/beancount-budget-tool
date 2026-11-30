@@ -291,3 +291,35 @@ def test_multipurpose_expense_asset_requires_explicit_fund(tmp_path: Path) -> No
 
     assert analysis.status == "pending"
     assert analysis.issues[0].code == "FUND_SOURCE_AMBIGUOUS"
+
+
+def test_balance_details_omit_zero_subjects(tmp_path: Path) -> None:
+    ledger = """\
+    option "operating_currency" "CNY"
+    2026-01-01 open Assets:Bank:A CNY
+    2026-01-01 open Assets:Bank:B CNY
+    2026-01-01 open Equity:Init CNY
+
+    2026-02-28 * "期初"
+      Assets:Bank:A 100 CNY
+      Equity:Init -100 CNY
+
+    2026-03-10 * "转出超过余额"
+      Assets:Bank:A -150 CNY
+        fund: "生活费"
+      Assets:Bank:B 150 CNY
+        fund: "生活费"
+    """
+    config = _write(
+        tmp_path,
+        ledger,
+        opening="Assets:Bank:A:\n  CNY:\n    生活费: '100'\n    旅游: '0'\n    投资: '0'",
+    )
+
+    analysis = compute(config, "2026-03")
+
+    assert analysis.status == "pending"
+    details = "\n".join(analysis.issues[0].details)
+    assert "生活费" in details
+    assert "旅游" not in details
+    assert "投资" not in details

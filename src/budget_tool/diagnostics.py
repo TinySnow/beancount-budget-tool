@@ -40,7 +40,9 @@ def _balance_details(
             (
                 (subject, amount)
                 for (account, subject, currency), amount in balances.items()
-                if account == posting.account and currency == posting.currency
+                if account == posting.account
+                and currency == posting.currency
+                and amount != 0
             ),
             key=lambda item: item[0],
         )
