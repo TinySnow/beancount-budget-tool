@@ -8,8 +8,16 @@ from decimal import Decimal
 from pathlib import Path
 
 from .chronology import order_same_day
+from .allocation import _allocation_rows, _debs_cash, _limit_rows
 from .config import load_config
-from .errors import InputError
+from .diagnostics import (
+    _account_declaration_issues,
+    _balance_details,
+    _issue,
+    _money_text,
+    _opening_issues,
+)
+from .errors import InputError, RuleError
 from .flow import handle_flow_transaction
 from .ledger import Transaction, load_ledger
 from .model import (
@@ -34,26 +42,8 @@ from .model import (
 )
 from .periods import CapPeriod, allocation_targets, cap_at, cycle_at, expense_targets
 from .plan import load_plan
+from .state import EngineState
 from .tags import parse_tag, parse_tracking
-
-
-class RuleError(Exception):
-    """交易本身不满足当前里程碑的规则。"""
-
-    def __init__(
-        self,
-        code: str,
-        problem: str,
-        fix: str,
-        after: str = "修好后重新运行",
-        details: tuple[str, ...] = (),
-    ) -> None:
-        self.code = code
-        self.problem = problem
-        self.fix = fix
-        self.after = after
-        self.details = details
-        super().__init__(problem)
 
 
 @dataclass(frozen=True)
@@ -1249,19 +1239,20 @@ def _apply_pad(
 def _apply(
     transaction: Transaction,
     config,
-    balances: dict[tuple[str, str, str], Decimal],
-    actual: dict[tuple[str, str], Decimal],
-    unbudgeted: dict[tuple[str, str], Decimal],
-    expenses: dict[tuple[str, str], Decimal],
-    tracking: dict[tuple[str, str], Decimal],
-    debts: dict[tuple[str, str], Decimal],
-    debt_totals: dict[str, Decimal],
-    events: list[FlowEvent],
-    mismatches: list[TransferMismatch],
-    allocation_events: list[tuple[date, str, str, Decimal]],
-    holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]],
-    realized: dict[tuple[str, str, str, str], Decimal],
+    state: EngineState,
 ) -> tuple[Decimal, Decimal]:
+    balances = state.balances
+    actual = state.actual
+    unbudgeted = state.unbudgeted
+    expenses = state.expenses
+    tracking = state.tracking
+    debts = state.debts
+    debt_totals = state.debt_totals
+    events = state.events
+    mismatches = state.mismatches
+    allocation_events = state.allocation_events
+    holdings = state.holdings
+    realized = state.realized
     for key in ("fund", "budget", "tracking"):
         if key in transaction.meta:
             raise RuleError(
@@ -1420,427 +1411,6 @@ def _apply(
     )
 
 
-def _money_text(value: Decimal) -> str:
-    return format(value, ".2f")
-
-
-def _balance_details(
-    transaction: Transaction,
-    balances: dict[tuple[str, str, str], Decimal],
-    holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]] | None = None,
-) -> tuple[str, ...]:
-    """失败交易前的账户用途余额，方便判断从哪里调资金。"""
-
-    lines = ["交易前账户余额（不是月末余额）："]
-    seen: set[tuple[str, str]] = set()
-    deltas: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    for posting in transaction.postings:
-        if posting.root != "Assets" or posting.number == 0:
-            continue
-        key = (posting.account, posting.currency)
-        deltas[key] += posting.number
-        if key in seen:
-            continue
-        seen.add(key)
-        lines.append(f"  {posting.account}  {posting.currency}")
-        lines.append(f"    本交易动账：{_money_text(deltas[key])}")
-        items = sorted(
-            (
-                (subject, amount)
-                for (account, subject, currency), amount in balances.items()
-                if account == posting.account and currency == posting.currency
-            ),
-            key=lambda item: item[0],
-        )
-        if not items:
-            lines.append("    （无余额）")
-        else:
-            for subject, amount in items:
-                available = amount if amount > 0 else Decimal("0")
-                lines.append(
-                    f"    {subject}：{_money_text(amount)}"
-                    f"（可划出 {_money_text(available)}）"
-                )
-    if len(lines) == 1:
-        return ()
-    subjects = {
-        subject
-        for posting in transaction.postings
-        if posting.root == "Assets" and posting.number != 0
-        for (account, subject, currency) in balances
-        if account == posting.account and currency == posting.currency
-    }
-    holding_lines: list[str] = []
-    holding_total = Decimal("0")
-    show_all_holdings = any(
-        posting.root == "Assets"
-        and posting.number != 0
-        and ":证券:" in posting.account
-        for posting in transaction.postings
-    )
-    for (
-        account,
-        symbol,
-        fund,
-        currency,
-        cost_date,
-        cost_number,
-    ), (quantity, cost) in sorted((holdings or {}).items()):
-        if quantity == 0:
-            continue
-        if not show_all_holdings and fund not in subjects:
-            continue
-        holding_lines.append(
-            f"  {account} {symbol} {fund} "
-            f"{cost_date:%Y-%m-%d} 成本 {_money_text(cost_number)} × "
-            f"{_money_text(quantity)} 合计 {_money_text(cost)} {currency}"
-        )
-        holding_total += cost
-    if holding_lines:
-        lines.append("交易前证券持仓（按成本）：")
-        lines.extend(holding_lines)
-        lines.append(f"  证券持仓成本合计：{_money_text(holding_total)}")
-        lines.append("  证券要先卖出变成现金，才能用于银行转账；不会自动卖出。")
-    lines.append("  以上为该交易前的余额；改用途请明确写虚拟调拨，不会自动挪用其他用途。")
-    return tuple(lines)
-
-
-def _issue(
-    transaction: Transaction,
-    error: RuleError,
-    details: tuple[str, ...] = (),
-) -> Issue:
-    at = transaction.source
-    return Issue(
-        code=error.code,
-        at=at,
-        problem=error.problem,
-        evidence=f"{at}（{transaction.payee} {transaction.narration}）",
-        fix=error.fix,
-        after=error.after,
-        details=error.details or details,
-    )
-
-
-def _account_declaration_issues(
-    config,
-    transactions: tuple[Transaction, ...],
-    opening_actual: dict[tuple[str, str], Decimal],
-) -> tuple[Issue, ...]:
-    """特殊账户族里出现新账户时，要求先在 config 里声明。"""
-
-    def family(account: str) -> str:
-        return ":".join(account.split(":")[:3])
-
-    special_families = {
-        family(account)
-        for account, rule in config.accounts.items()
-        if rule.kind in {"flow", "securities"} or not rule.payable
-    }
-    seen: dict[str, Source] = {}
-    for transaction in transactions:
-        for posting in transaction.postings:
-            if posting.root != "Assets" or posting.account in config.accounts:
-                continue
-            if family(posting.account) in special_families:
-                seen.setdefault(posting.account, transaction.source)
-    for account, _currency in opening_actual:
-        if account not in config.accounts and family(account) in special_families:
-            seen.setdefault(account, Source(str(config.path), 0))
-    issues: list[Issue] = []
-    for account, source in sorted(seen.items()):
-        issues.append(
-            Issue(
-                code="ACCOUNT_DECLARATION_MISSING",
-                at=source,
-                problem=f"账户 `{account}` 未在 ledger.accounts 中声明",
-                evidence=f"同组账户已有 flow/securities/不可支付声明：{family(account)}",
-                fix=(
-                    f"在 `ledger.accounts.{account}` 下补 `kind`、默认 `fund` 或 `payable`"
-                ),
-                after="声明后重新运行",
-            )
-        )
-    return tuple(issues)
-
-
-def _opening_issues(
-    config, opening_actual: dict[tuple[str, str], Decimal]
-) -> tuple[Issue, ...]:
-    issues: list[Issue] = []
-    at = Source(str(config.path), 0)
-    actual = {key: value for key, value in opening_actual.items() if value != 0}
-
-    for (account, currency), actual_amount in actual.items():
-        declared = sum(
-            amount
-            for (item_account, item_currency, _subject), amount in config.opening.items()
-            if item_account == account and item_currency == currency
-        )
-        if declared == 0:
-            issues.append(
-                Issue(
-                    code="OPENING_MISSING",
-                    at=at,
-                    problem="这个账户有期初余额，但没有在 opening 里拆分用途",
-                    evidence=f"{account} {currency} 起算日余额 {actual_amount}",
-                    fix=f"在 config.yml 的 opening 下补 `{account}` 的 `{currency}` 用途拆分，合计等于 {actual_amount}",
-                    after="补齐后这条会消失",
-                )
-            )
-        elif declared != actual_amount:
-            issues.append(
-                Issue(
-                    code="OPENING_MISMATCH",
-                    at=at,
-                    problem="opening 的用途合计和账户真实余额不一致",
-                    evidence=f"{account} {currency} 真实余额 {actual_amount}，opening 合计 {declared}，差 {declared - actual_amount}",
-                    fix=f"调整 `{account}` 的 `{currency}` 用途金额，使合计等于 {actual_amount}",
-                    after="补齐后这条会消失",
-                )
-            )
-
-    for (account, currency, subject), amount in config.opening.items():
-        if (account, currency) not in actual and amount != 0:
-            issues.append(
-                Issue(
-                    code="OPENING_EXTRA",
-                    at=at,
-                    problem="opening 里的账户或币种在起算日没有对应余额",
-                    evidence=f"{account} {currency} {subject} 写了 {amount}",
-                    fix=f"删掉 `{account}` 的 `{currency}` 这一项，或核对账户名/币种",
-                    after="删除后这条会消失",
-                )
-            )
-    return tuple(issues)
-
-
-def _debs_cash(
-    balances: dict[tuple[str, str, str], Decimal], config
-) -> Decimal:
-    """默认支出用途在可支付账户里的现金。"""
-
-    totals: dict[str, Decimal] = defaultdict(Decimal)
-    for (account, subject, currency), amount in balances.items():
-        if currency != config.currency:
-            continue
-        rule = config.accounts.get(account)
-        if rule is not None and not rule.payable:
-            continue
-        totals[subject] += amount
-    total = totals.get(config.expense_purpose, Decimal("0"))
-    protected_shortfall = sum(
-        (amount for subject, amount in totals.items() if subject != config.expense_purpose and amount < 0),
-        Decimal("0"),
-    )
-    return total + protected_shortfall
-
-
-def _category_spent(
-    events: list[FlowEvent],
-    subject: str,
-    currency: str,
-    start: date,
-    as_of: date,
-) -> Decimal:
-    """某类别（含子类）在一个窗口内的净消费。"""
-
-    return sum(
-        (
-            event.amount
-            for event in events
-            if event.kind == "expense"
-            and event.currency == currency
-            and start <= event.date <= as_of
-            and (event.subject == subject or event.subject.startswith(subject + "."))
-        ),
-        Decimal("0"),
-    )
-
-
-def _limit_rows(
-    plan,
-    cap: CapPeriod,
-    as_of: date,
-    events: list[FlowEvent],
-    config,
-    balances: dict[tuple[str, str, str], Decimal],
-    debs_now: Decimal,
-    debs_start: Decimal,
-) -> tuple[tuple[LimitRow, ...], tuple[Issue, ...]]:
-    """按当前周期生成限额五列；null 目标和用途目标先待审。"""
-
-    targets = expense_targets(plan, cap.start)
-    fund_subjects = {subject for (_account, subject, _currency) in balances}
-    categories = {event.subject for event in events if event.kind == "expense"}
-    rows: list[LimitRow] = []
-    issues: list[Issue] = []
-    at = Source(str(config.path), 0)
-
-    for subject, target in sorted(targets.items()):
-        if target.kind == "null":
-            issues.append(
-                Issue(
-                    code="TARGET_NULL",
-                    at=at,
-                    problem="这个限额目标写了 null，还没决定",
-                    evidence=f"`expense_targets.{subject}` 是 null",
-                    fix=f"把 `{subject}` 改成金额，或改成 `not_assessed`",
-                    after="确定后即可计算最多可花",
-                )
-            )
-            continue
-        is_category = subject in categories or any(
-            name.startswith(subject + ".") for name in categories
-        )
-        if subject in fund_subjects and not is_category:
-            issues.append(
-                Issue(
-                    code="TARGET_PURPOSE_UNSUPPORTED",
-                    at=at,
-                    problem="当前小步只支持给消费类别设限额，还不支持给用途设限额",
-                    evidence=f"`expense_targets.{subject}` 指向的是用途",
-                    fix=f"先给对应的消费类别设上限，或等用途限额这一小步",
-                    after="用途限额实现后可计算",
-                )
-            )
-            continue
-
-        spent = _category_spent(events, subject, config.currency, cap.start, as_of)
-        carryover = debs_start
-        if target.kind == "not_assessed":
-            rows.append(
-                LimitRow(
-                    subject=subject,
-                    currency=config.currency,
-                    plan=None,
-                    spent=spent,
-                    theoretical=None,
-                    actual=debs_now,
-                    max_spendable=None,
-                    carryover=carryover,
-                    overspend=Decimal("0"),
-                    cash_shortfall=Decimal("0"),
-                    status="不考核",
-                )
-            )
-            continue
-
-        plan_amount = target.amount or Decimal("0")
-        theoretical = plan_amount - spent
-        max_spendable = min(theoretical, debs_now)
-        overspend = max(Decimal("0"), -theoretical)
-        cash_shortfall = max(Decimal("0"), -debs_now)
-        if overspend > 0:
-            status = "超支"
-        elif cash_shortfall > 0:
-            status = "现金缺口"
-        else:
-            status = "正常"
-        rows.append(
-            LimitRow(
-                subject=subject,
-                currency=config.currency,
-                plan=plan_amount,
-                spent=spent,
-                theoretical=theoretical,
-                actual=debs_now,
-                max_spendable=max_spendable,
-                carryover=carryover,
-                overspend=overspend,
-                cash_shortfall=cash_shortfall,
-                status=status,
-            )
-        )
-    return tuple(rows), tuple(issues)
-
-
-def _subject_totals(
-    balances: dict[tuple[str, str, str], Decimal], currency: str
-) -> dict[str, Decimal]:
-    totals: dict[str, Decimal] = defaultdict(Decimal)
-    for (_account, subject, item_currency), amount in balances.items():
-        if item_currency == currency:
-            totals[subject] += amount
-    return dict(totals)
-
-
-def _allocation_rows(
-    plan,
-    month_start: date,
-    month_label: str,
-    start_balances: dict[tuple[str, str, str], Decimal],
-    end_balances: dict[tuple[str, str, str], Decimal],
-    config,
-    adjustments: dict[tuple[str, str], Decimal] | None = None,
-) -> tuple[tuple[AllocationRow, ...], tuple[Issue, ...]]:
-    """按自然月给出增值目标的计划、实际、差额和期末余额。"""
-
-    targets = allocation_targets(plan, month_start.year, month_start.month)
-    start_totals = _subject_totals(start_balances, config.currency)
-    end_totals = _subject_totals(end_balances, config.currency)
-    declared = set(plan.purposes)
-    rows: list[AllocationRow] = []
-    issues: list[Issue] = []
-    at = Source(str(config.path), 0)
-
-    for subject, target in sorted(targets.items()):
-        if target.kind == "null":
-            issues.append(
-                Issue(
-                    code="ALLOCATION_TARGET_NULL",
-                    at=at,
-                    problem="这个增值目标写了 null，还没决定",
-                    evidence=f"`allocation_targets.{subject}` 是 null",
-                    fix=f"把 `{subject}` 改成金额，或改成 `not_assessed`",
-                    after="确定后即可计算差额",
-                )
-            )
-            continue
-        actual = end_totals.get(subject, Decimal("0")) - start_totals.get(
-            subject, Decimal("0")
-        )
-        if adjustments is not None:
-            actual += adjustments.get((subject, config.currency), Decimal("0"))
-        balance = end_totals.get(subject, Decimal("0"))
-        if target.kind == "not_assessed":
-            rows.append(
-                AllocationRow(
-                    subject=subject,
-                    currency=config.currency,
-                    plan=None,
-                    actual=actual,
-                    difference=None,
-                    balance=balance,
-                    status="不考核",
-                    month=month_label,
-                )
-            )
-            continue
-        plan_amount = target.amount or Decimal("0")
-        difference = actual - plan_amount
-        status = "达标" if difference >= 0 else "未达标"
-        if (
-            subject not in start_totals
-            and subject not in end_totals
-            and subject not in declared
-        ):
-            status = "科目未出现"
-        rows.append(
-            AllocationRow(
-                subject=subject,
-                currency=config.currency,
-                plan=plan_amount,
-                actual=actual,
-                difference=difference,
-                balance=balance,
-                status=status,
-                month=month_label,
-            )
-        )
-    return tuple(rows), tuple(issues)
-
-
 def _pending(
     config,
     plan,
@@ -1944,11 +1514,26 @@ def compute(
     if opening_issues:
         return _pending(config, plan, start, period_end, as_of, opening_issues, mode)
 
-    balances: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    state = EngineState(
+        balances=defaultdict(Decimal),
+        actual=defaultdict(Decimal),
+        unbudgeted=defaultdict(Decimal),
+        expenses=defaultdict(Decimal),
+        tracking=defaultdict(Decimal),
+        debts=defaultdict(Decimal),
+        debt_totals={"borrowed": Decimal("0"), "repaid": Decimal("0")},
+        events=[],
+        mismatches=[],
+        allocation_events=[],
+        book=defaultdict(Decimal),
+        flow_events=[],
+        holdings={},
+        realized={},
+    )
+    balances = state.balances
+    actual = state.actual
     for (account, currency, subject), amount in config.opening.items():
         _add(balances, account, subject, currency, amount)
-
-    actual: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     for (account, currency), amount in opening_actual.items():
         actual[(account, currency)] += amount
 
@@ -1975,20 +1560,18 @@ def compute(
         boundary = pending_boundaries.pop(0)
         snapshots[boundary] = dict(balances)
 
-    unbudgeted: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    book: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
-    allocation_events: list[tuple[date, str, str, Decimal]] = []
-    flow_events: list[FlowBookEvent] = []
-    mismatches: list[TransferMismatch] = []
-    holdings: dict[
-        tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]
-    ] = {}
-    realized: dict[tuple[str, str, str, str], Decimal] = {}
-    expenses: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    tracking: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    debts: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    debt_totals = {"borrowed": Decimal("0"), "repaid": Decimal("0")}
-    events: list[FlowEvent] = []
+    unbudgeted = state.unbudgeted
+    book = state.book
+    allocation_events = state.allocation_events
+    flow_events = state.flow_events
+    mismatches = state.mismatches
+    holdings = state.holdings
+    realized = state.realized
+    expenses = state.expenses
+    tracking = state.tracking
+    debts = state.debts
+    debt_totals = state.debt_totals
+    events = state.events
     issues: list[Issue] = []
 
     cap_start_debs: Decimal | None = None
@@ -2032,22 +1615,7 @@ def compute(
             flow_events.extend(flow.events)
             continue
         try:
-            _apply(
-                transaction,
-                config,
-                balances,
-                actual,
-                unbudgeted,
-                expenses,
-                tracking,
-                debts,
-                debt_totals,
-                events,
-                mismatches,
-                allocation_events,
-                holdings,
-                realized,
-            )
+            _apply(transaction, config, state)
         except RuleError as error:
             issues.append(
                 _issue(
