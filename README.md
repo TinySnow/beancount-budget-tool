@@ -2,7 +2,7 @@
 
 从 Beancount 账本核对预算用途、消费类别和可花金额，并生成预算报告。
 
-当前阶段：**里程碑 5a（补标签，用户侧）与 5b（报告完整化，实现侧）并行**。2026-01 到 2026-06 已认证；2026-07 到 09 由用户侧继续补标签。2023-08 到 2026-06 共 35 个月，与 v6 的规范化对比全部一致。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分，以及报告的总览、本期收入/消费/流量汇总、外币分区、警告和来源下钻，还有只读 TUI、账本热更新、JSON 导出和 v6 月度对比。查询界面、报告完整化和 2026-07 到 09 的标签还没做。
+当前阶段：**里程碑 5a（补标签，用户侧）与 6（查询，实现侧）并行**，5b 报告主体已完成。2026-01 到 2026-06 已认证；2026-07 到 09 由用户侧继续补标签。2023-08 到 2026-06 共 35 个月，与 v6 的规范化对比全部一致。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分，以及报告的总览、本期收入/消费/流量汇总、外币分区、警告和来源下钻，还有只读 TUI、账本热更新、JSON 导出和 v6 月度对比。查询界面、报告完整化和 2026-07 到 09 的标签还没做。
 
 ## 可执行文件
 
@@ -71,6 +71,7 @@ TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
 - `budget-tool tui`：月报、待审清单、账本/配置热更新；
 - `budget-tool issues`：直接输出待审文件和行号，巡检模式会继续扫完全部交易；
 - `budget-tool export`：导出稳定 JSON；
+- `budget-tool query flow`：按预算科目/账户查询区间流水，带期初、逐笔变动、变动后余额和账本来源；
 - `budget-tool compare`：把新工具和 v6 的月度 JSON 做规范化对比；
 - 报告增加“本期流量”（带账本 `文件:行号` 来源）、“本期收入”、“本期消费”占比/合计、“警告”（负余额、限额超支、现金缺口、用途不一致转移）和“外币分区（原币）”；
 - 多用途资产腿必须显式 fund，否则报 `FUND_SOURCE_AMBIGUOUS`；
@@ -88,6 +89,8 @@ python3.14 -m venv .venv
 .venv/bin/budget-tool issues --config real/config.yml --month 2026-06
 .venv/bin/budget-tool tui --config real/config.yml --month 2026-06
 .venv/bin/budget-tool export --config real/config.yml --month 2026-06
+.venv/bin/budget-tool query flow --config real/config.yml \
+  --from 2026-06 --to 2026-06 --subject 生活费
 .venv/bin/budget-tool compare --config real/config.yml --v6-dir /tmp/v6-json \
   --from 2023-08 --to 2026-06
 .venv/bin/pytest -q
@@ -130,6 +133,7 @@ beancount-budget/
 │   ├── 交易层：handlers.py securities.py
 │   ├── 计算辅助：state.py allocation.py diagnostics.py
 │   ├── 编排层：engine.py
+│   ├── 查询层：query.py
 │   ├── 呈现层：report.py audit.py export.py compare.py
 │   └── 入口层：cli.py tui.py
 └── tests/

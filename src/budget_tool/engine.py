@@ -46,7 +46,7 @@ from .model import (
 from .periods import cap_at, cycle_at
 from .plan import load_plan
 from .securities import _apply_securities
-from .state import EngineState
+from .state import BalanceTrace, EngineState, TraceBalances
 
 
 
@@ -295,6 +295,7 @@ def compute(
     cycle_start: str | None = None,
     *,
     collect_all: bool = False,
+    trace: list[BalanceTrace] | None = None,
 ) -> Analysis:
     """读入三份输入，算出月报或发薪周期报告。
 
@@ -348,7 +349,7 @@ def compute(
         return _pending(config, plan, start, period_end, as_of, opening_issues, mode)
 
     state = EngineState(
-        balances=defaultdict(Decimal),
+        balances=TraceBalances(trace) if trace is not None else defaultdict(Decimal),
         actual=defaultdict(Decimal),
         unbudgeted=defaultdict(Decimal),
         expenses=defaultdict(Decimal),
@@ -369,6 +370,8 @@ def compute(
         _add(balances, account, subject, currency, amount)
     for (account, currency), amount in opening_actual.items():
         actual[(account, currency)] += amount
+    if isinstance(balances, TraceBalances):
+        balances.enabled = True
 
     # 报告期内按自然月切窗口；工资周期可能跨月。
     month_windows: list[tuple[date, date, date]] = []
@@ -417,6 +420,12 @@ def compute(
             snapshots[boundary] = dict(balances)
         if cap is not None and cap_start_debs is None and transaction.date >= cap.start:
             cap_start_debs = _debs_cash(balances, config)
+        if isinstance(balances, TraceBalances):
+            balances.set_context(
+                transaction.date,
+                transaction.source,
+                f"{transaction.payee} {transaction.narration}".strip(),
+            )
         flow = handle_flow_transaction(transaction, config, balances)
         if flow is not None:
             if flow.issues:

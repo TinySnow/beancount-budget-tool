@@ -44,6 +44,17 @@ def build_parser() -> argparse.ArgumentParser:
     export_period.add_argument("--month", help="月报月份，格式 YYYY-MM")
     export_period.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
 
+    query = subparsers.add_parser("query", help="查询流水、余额等")
+    query_sub = query.add_subparsers(dest="query_command", required=True)
+    flow = query_sub.add_parser("flow", help="按预算科目/账户查询区间流水")
+    flow.add_argument("--config", required=True, type=Path, help="config.yml 路径")
+    flow.add_argument("--from", dest="from_month", required=True, help="起始月份 YYYY-MM")
+    flow.add_argument("--to", dest="to_month", required=True, help="结束月份 YYYY-MM")
+    flow.add_argument("--subject", help="预算科目（用途），例如 生活费")
+    flow.add_argument("--account", help="会计科目，例如 Assets:Bank:...")
+    flow.add_argument("--currency", help="币种，例如 CNY")
+    flow.add_argument("--format", choices=("text", "json"), default="text")
+
     tui = subparsers.add_parser("tui", help="打开只读终端界面；账本变化会自动重算")
     tui.add_argument("--config", required=True, type=Path, help="config.yml 路径")
     tui.add_argument("--month", help="初始月份，格式 YYYY-MM；默认当前月")
@@ -93,6 +104,18 @@ def main(argv: list[str] | None = None) -> int:
             analysis = compute(args.config, args.month, args.cycle)
             print(json.dumps(analysis_to_dict(analysis), ensure_ascii=False, indent=2))
             return 0 if analysis.status == "certified" else 1
+        if args.command == "query":
+            from .query import run_flow_query
+
+            return run_flow_query(
+                args.config,
+                args.from_month,
+                args.to_month,
+                subject=args.subject,
+                account=args.account,
+                currency=args.currency,
+                output_format=args.format,
+            )
         if args.command == "tui":
             from .tui import current_month, run_tui
 

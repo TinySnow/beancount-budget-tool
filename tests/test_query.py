@@ -1,0 +1,93 @@
+"""查询流水的基础行为。"""
+
+import textwrap
+from decimal import Decimal
+from pathlib import Path
+
+from budget_tool.query import QueryFlowResult, query_flow, render_flow_text
+
+
+def _write_case(tmp_path: Path) -> Path:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Bank CNY
+            2026-01-01 open Assets:Wallet CNY
+            2026-01-01 open Equity:Init CNY
+            2026-01-01 open Expenses:Food CNY
+
+            2026-02-28 * "期初"
+              Assets:Bank 1000 CNY
+              Equity:Init -1000 CNY
+
+            2026-03-05 * "转到钱包"
+              Assets:Bank -100 CNY
+                fund: "生活费"
+              Assets:Wallet 100 CNY
+                fund: "生活费"
+
+            2026-03-10 * "午饭"
+              Expenses:Food 10 CNY
+              Assets:Wallet -10 CNY
+                fund: "生活费"
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        """\
+ledger:
+  path: main.bean
+  cutover: '2026-03-01'
+  opening:
+    Assets:Bank:
+      CNY:
+        生活费: '1000'
+budgets: budget.yml
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+  income_category: 自由资金
+cycle:
+  mode: month
+report:
+  currency: CNY
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text("periods:\n  '2026-03': {}\n", encoding="utf-8")
+    return tmp_path / "config.yml"
+
+
+def test_query_flow_subject_across_accounts(tmp_path: Path) -> None:
+    result = query_flow(
+        _write_case(tmp_path),
+        "2026-03",
+        "2026-03",
+        subject="生活费",
+    )
+
+    assert isinstance(result, QueryFlowResult)
+    assert sum(row.balance for row in result.opening) == Decimal("1000")
+    assert len(result.changes) == 3
+    assert sum(row.balance for row in result.closing) == Decimal("990")
+    assert "Assets:Bank" in result.changes[0].account
+    assert "main.bean:" in result.changes[0].source
+    assert "【期初】" in render_flow_text(result)
+
+
+def test_query_flow_can_filter_account(tmp_path: Path) -> None:
+    result = query_flow(
+        _write_case(tmp_path),
+        "2026-03",
+        "2026-03",
+        subject="生活费",
+        account="Assets:Bank",
+    )
+
+    assert isinstance(result, QueryFlowResult)
+    assert len(result.changes) == 1
+    assert result.changes[0].amount == Decimal("-100")
+    assert result.closing[0].balance == Decimal("900")

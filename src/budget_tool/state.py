@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from .model import FlowBookEvent, FlowEvent, TransferMismatch
+from .model import FlowBookEvent, FlowEvent, Source, TransferMismatch
 
 
 @dataclass
@@ -29,3 +29,59 @@ class EngineState:
     flow_events: list[FlowBookEvent]
     holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]]
     realized: dict[tuple[str, str, str, str], Decimal]
+
+
+@dataclass(frozen=True)
+class BalanceTrace:
+    """一笔交易造成的账户用途余额变动，用于查询流水。"""
+
+    date: date
+    account: str
+    subject: str
+    currency: str
+    amount: Decimal
+    source: Source | None
+    description: str
+
+
+class TraceBalances(dict):
+    """可选的余额追踪字典；只在查询时启用。"""
+
+    def __init__(self, records: list[BalanceTrace]) -> None:
+        super().__init__()
+        self.records = records
+        self.enabled = False
+        self.current_date: date | None = None
+        self.current_source: Source | None = None
+        self.current_description = ""
+
+    def __missing__(self, key):
+        return Decimal("0")
+
+    def set_context(
+        self, day: date, source: Source | None, description: str
+    ) -> None:
+        self.current_date = day
+        self.current_source = source
+        self.current_description = description
+
+    def __setitem__(self, key, value) -> None:
+        old = self.get(key, Decimal("0"))
+        super().__setitem__(key, value)
+        if not self.enabled or self.current_date is None:
+            return
+        delta = value - old
+        if delta == 0:
+            return
+        account, subject, currency = key
+        self.records.append(
+            BalanceTrace(
+                date=self.current_date,
+                account=account,
+                subject=subject,
+                currency=currency,
+                amount=delta,
+                source=self.current_source,
+                description=self.current_description,
+            )
+        )

@@ -1,0 +1,290 @@
+"""查询命令：按预算科目和账户查看流水。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+from .audit import pending_text
+from .engine import compute
+from .errors import InputError
+from .model import Source
+from .state import BalanceTrace
+
+
+@dataclass(frozen=True)
+class QueryFlowRow:
+    date: date
+    account: str
+    subject: str
+    currency: str
+    amount: Decimal
+    balance: Decimal
+    description: str
+    source: str
+
+
+@dataclass(frozen=True)
+class QueryFlowResult:
+    from_month: str
+    to_month: str
+    start: date
+    end: date
+    subject: str | None
+    account: str | None
+    currency: str | None
+    opening: tuple[QueryFlowRow, ...]
+    changes: tuple[QueryFlowRow, ...]
+    closing: tuple[QueryFlowRow, ...]
+    ledger_source: Source | None
+
+
+def _month_start(month: str) -> date:
+    try:
+        year, number = (int(part) for part in month.split("-", 1))
+        return date(year, number, 1)
+    except (ValueError, TypeError) as exc:
+        raise InputError("`--from/--to` 必须是 YYYY-MM") from exc
+
+
+def _month_end(month: str) -> date:
+    from calendar import monthrange
+
+    start = _month_start(month)
+    return date(start.year, start.month, monthrange(start.year, start.month)[1])
+
+
+def _matches(
+    account: str,
+    subject: str,
+    currency: str,
+    wanted_account: str | None,
+    wanted_subject: str | None,
+    wanted_currency: str | None,
+) -> bool:
+    return (
+        (wanted_account is None or account == wanted_account)
+        and (wanted_subject is None or subject == wanted_subject)
+        and (wanted_currency is None or currency == wanted_currency)
+    )
+
+
+def query_flow(
+    config_path: Path,
+    from_month: str,
+    to_month: str,
+    *,
+    subject: str | None = None,
+    account: str | None = None,
+    currency: str | None = None,
+) -> QueryFlowResult | object:
+    """查询某个用途/账户在区间内的逐笔余额变化。
+
+    返回 `Analysis` 表示待审，调用方只展示待审原因，不展示数字。
+    """
+
+    start = _month_start(from_month)
+    end = _month_end(to_month)
+    if start > end:
+        raise InputError("`--from` 不能晚于 `--to`")
+    trace: list[BalanceTrace] = []
+    analysis = compute(
+        config_path,
+        to_month,
+        trace=trace,
+        collect_all=True,
+    )
+    if analysis.status != "certified":
+        return analysis
+    query_end = min(end, analysis.as_of)
+    if query_end < start:
+        raise InputError("查询区间还没有账本数据")
+
+    opening: dict[tuple[str, str, str], Decimal] = {}
+
+    def add_opening(key: tuple[str, str, str], amount: Decimal) -> None:
+        opening[key] = opening.get(key, Decimal("0")) + amount
+
+    # config.opening 的键是 (account, currency, subject)。
+    for (acct, cur, subj), amount in analysis.config.opening.items():
+        if _matches(acct, subj, cur, account, subject, currency):
+            add_opening((acct, subj, cur), amount)
+    for item in trace:
+        if item.date >= start:
+            break
+        if _matches(
+            item.account, item.subject, item.currency, account, subject, currency
+        ):
+            add_opening(
+                (item.account, item.subject, item.currency), item.amount
+            )
+
+    opening_rows = tuple(
+        QueryFlowRow(
+            date=start,
+            account=acct,
+            subject=subj,
+            currency=cur,
+            amount=Decimal("0"),
+            balance=amount,
+            description="期初",
+            source="—",
+        )
+        for (acct, subj, cur), amount in sorted(opening.items())
+        if amount != 0
+    )
+    balances: dict[tuple[str, str, str], Decimal] = dict(opening)
+    changes: list[QueryFlowRow] = []
+    for item in trace:
+        if item.date < start or item.date > query_end:
+            continue
+        if not _matches(
+            item.account, item.subject, item.currency, account, subject, currency
+        ):
+            continue
+        key = (item.account, item.subject, item.currency)
+        balances[key] = balances.get(key, Decimal("0")) + item.amount
+        changes.append(
+            QueryFlowRow(
+                date=item.date,
+                account=item.account,
+                subject=item.subject,
+                currency=item.currency,
+                amount=item.amount,
+                balance=balances[key],
+                description=item.description,
+                source=str(item.source) if item.source is not None else "—",
+            )
+        )
+    closing = tuple(
+        QueryFlowRow(
+            date=query_end,
+            account=acct,
+            subject=subj,
+            currency=cur,
+            amount=Decimal("0"),
+            balance=amount,
+            description="期末",
+            source="—",
+        )
+        for (acct, subj, cur), amount in sorted(balances.items())
+    )
+    return QueryFlowResult(
+        from_month=from_month,
+        to_month=to_month,
+        start=start,
+        end=query_end,
+        subject=subject,
+        account=account,
+        currency=currency,
+        opening=opening_rows,
+        changes=tuple(changes),
+        closing=closing,
+        ledger_source=None,
+    )
+
+
+def _money(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def render_flow_text(result: QueryFlowResult) -> str:
+    title = result.subject or result.account or "全部"
+    lines = [
+        f"{result.start:%Y-%m-%d} ~ {result.end:%Y-%m-%d}  流水：{title}",
+        "",
+    ]
+    if result.opening:
+        lines.append("【期初】")
+        for row in result.opening:
+            lines.append(
+                f"  {row.account} / {row.subject} / {row.currency}  "
+                f"{_money(row.balance)}"
+            )
+    else:
+        lines.append("【期初】")
+        lines.append("  （无）")
+    lines.extend(["", "【逐笔变动】"])
+    if result.changes:
+        lines.append("  日期        账户  用途  摘要  变动  变动后余额  来源")
+        for row in result.changes:
+            lines.append(
+                f"  {row.date:%Y-%m-%d}  {row.account}  {row.subject}  "
+                f"{row.description}  {_money(row.amount)}  "
+                f"{_money(row.balance)}  {row.source}"
+            )
+    else:
+        lines.append("  （无）")
+    lines.extend(["", "【期末】"])
+    if result.closing:
+        for row in result.closing:
+            lines.append(
+                f"  {row.account} / {row.subject} / {row.currency}  "
+                f"{_money(row.balance)}"
+            )
+    else:
+        lines.append("  （无）")
+    return "\n".join(lines) + "\n"
+
+
+def result_to_dict(result: QueryFlowResult) -> dict:
+    def rows(values):
+        return [
+            {
+                "date": row.date.isoformat(),
+                "account": row.account,
+                "subject": row.subject,
+                "currency": row.currency,
+                "amount": format(row.amount, "f"),
+                "balance": format(row.balance, "f"),
+                "description": row.description,
+                "source": row.source,
+            }
+            for row in values
+        ]
+
+    return {
+        "from": result.from_month,
+        "to": result.to_month,
+        "start": result.start.isoformat(),
+        "end": result.end.isoformat(),
+        "subject": result.subject,
+        "account": result.account,
+        "currency": result.currency,
+        "opening": rows(result.opening),
+        "changes": rows(result.changes),
+        "closing": rows(result.closing),
+    }
+
+
+def run_flow_query(
+    config_path: Path,
+    from_month: str,
+    to_month: str,
+    *,
+    subject: str | None,
+    account: str | None,
+    currency: str | None,
+    output_format: str,
+) -> int:
+    if not subject and not account:
+        raise InputError("query flow 至少需要 --subject 或 --account")
+    result = query_flow(
+        config_path,
+        from_month,
+        to_month,
+        subject=subject,
+        account=account,
+        currency=currency,
+    )
+    if not isinstance(result, QueryFlowResult):
+        print(pending_text(result), end="")
+        return 1
+    if output_format == "json":
+        print(json.dumps(result_to_dict(result), ensure_ascii=False, indent=2))
+    else:
+        print(render_flow_text(result), end="")
+    return 0
