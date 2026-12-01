@@ -9,6 +9,7 @@ from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
+from textual.binding import Binding
 from textual.widgets import Footer, Header, Static
 
 from .audit import certified_text, pending_text
@@ -83,14 +84,18 @@ class BudgetTui(App):
     #body { padding: 1 2; width: 100%; }
     """
     BINDINGS = [
-        ("q", "quit", "退出"),
-        ("r", "reload", "重算"),
-        ("p", "toggle_pending", "报告/待审"),
-        ("]", "next_section", "下一分区"),
-        ("[", "prev_section", "上一分区"),
-        ("c", "toggle_cycle", "自然月/工资周期"),
-        ("left", "prev_month", "上月"),
-        ("right", "next_month", "下月"),
+        Binding("q", "quit", "退出"),
+        Binding("r", "reload", "重算"),
+        Binding("p", "toggle_pending", "报告/待审"),
+        Binding("up", "prev_section", "", show=False),
+        Binding(
+            "down", "next_section", "切换分区", key_display="↑/↓"
+        ),
+        Binding("c", "toggle_cycle", "自然月/工资周期"),
+        Binding("left", "prev_month", "", show=False),
+        Binding(
+            "right", "next_month", "切换月份", key_display="←/→"
+        ),
     ]
 
     def __init__(self, config_path: Path, month: str | None = None) -> None:
