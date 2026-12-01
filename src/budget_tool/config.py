@@ -14,17 +14,17 @@ from pathlib import Path
 import yaml
 
 from .errors import InputError
-from .model import AccountRule, Config
+from .model import AccountRule, Config, ConversionRule
 
 _TOP_LEVEL = {"ledger", "budgets", "defaults", "cycle", "report", "cache", "debug"}
-_LEDGER_KEYS = {"path", "cutover", "accounts", "opening"}
+_LEDGER_KEYS = {"path", "cutover", "accounts", "opening", "conversions"}
 _DEFAULT_KEYS = {
     "income_purpose",
     "expense_purpose",
     "expense_category",
     "income_category",
 }
-_ACCOUNT_KEYS = {"fund", "dibs", "debs", "payable", "kind"}
+_ACCOUNT_KEYS = {"fund", "dibs", "debs", "payable", "kind", "auto_draw"}
 
 
 def _read_yaml(path: Path) -> dict:
@@ -80,6 +80,15 @@ def _parse_accounts(ledger: dict, path: Path) -> dict[str, AccountRule]:
             raise InputError(
                 f"账户 `{account}` 的 kind 只能是 balance、flow 或 securities", str(path)
             )
+        auto_draw_raw = raw.get("auto_draw") or []
+        if (
+            not isinstance(auto_draw_raw, list)
+            or not all(isinstance(value, str) and value.strip() for value in auto_draw_raw)
+        ):
+            raise InputError(
+                f"账户 `{account}` 的 auto_draw 必须是非空字符串列表", str(path)
+            )
+        auto_draw = tuple(value.strip() for value in auto_draw_raw)
         payable = raw.get("payable", kind == "balance")
         if not isinstance(payable, bool):
             raise InputError(f"账户 `{account}` 的 payable 必须是布尔值", str(path))
@@ -92,9 +101,85 @@ def _parse_accounts(ledger: dict, path: Path) -> dict[str, AccountRule]:
                 f"账户 `{account}` 不要同时配置 fund 和 dibs/debs", str(path)
             )
         accounts[account] = AccountRule(
-            fund=fund, dibs=dibs, debs=debs, payable=payable, kind=kind
+            fund=fund,
+            dibs=dibs,
+            debs=debs,
+            payable=payable,
+            kind=kind,
+            auto_draw=auto_draw,
         )
     return accounts
+
+
+def _parse_conversions(ledger: dict, path: Path) -> tuple[ConversionRule, ...]:
+    raw = ledger.get("conversions") or []
+    if not isinstance(raw, list):
+        raise InputError("`ledger.conversions` 必须是列表", str(path))
+    rules: list[ConversionRule] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise InputError(f"`ledger.conversions[{index}]` 必须是映射", str(path))
+        unknown = set(item) - {
+            "symbols", "match", "fee_fund", "interest_fund", "mode", "start"
+        }
+        if unknown:
+            raise InputError(
+                f"`ledger.conversions[{index}]` 未知字段：{', '.join(sorted(unknown))}",
+                str(path),
+            )
+        mode = item.get("mode", "preserve_principal")
+        if mode != "preserve_principal":
+            raise InputError(
+                f"`ledger.conversions[{index}].mode` 目前只支持 preserve_principal",
+                str(path),
+            )
+        symbols = item.get("symbols")
+        if (
+            not isinstance(symbols, list)
+            or not symbols
+            or not all(isinstance(value, str) and value.strip() for value in symbols)
+        ):
+            raise InputError(
+                f"`ledger.conversions[{index}].symbols` 必须是非空字符串列表",
+                str(path),
+            )
+        match = item.get("match")
+        if (
+            not isinstance(match, list)
+            or not match
+            or not all(isinstance(value, str) and value.strip() for value in match)
+        ):
+            raise InputError(
+                f"`ledger.conversions[{index}].match` 必须是非空字符串列表",
+                str(path),
+            )
+        fee_fund = _required_text(item, "fee_fund", path)
+        interest_fund = _required_text(item, "interest_fund", path)
+        start_raw = item.get("start")
+        start = None
+        if start_raw is not None:
+            if not isinstance(start_raw, str):
+                raise InputError(
+                    f"`ledger.conversions[{index}].start` 必须是 YYYY-MM-DD",
+                    str(path),
+                )
+            try:
+                start = date.fromisoformat(start_raw)
+            except ValueError as exc:
+                raise InputError(
+                    f"`ledger.conversions[{index}].start` 必须是 YYYY-MM-DD",
+                    str(path),
+                ) from exc
+        rules.append(
+            ConversionRule(
+                symbols=tuple(value.strip() for value in symbols),
+                match=tuple(value.strip() for value in match),
+                fee_fund=fee_fund,
+                interest_fund=interest_fund,
+                start=start,
+            )
+        )
+    return tuple(rules)
 
 
 def _parse_opening(ledger: dict, path: Path) -> dict[tuple[str, str, str], Decimal]:
@@ -206,6 +291,7 @@ def load_config(path: Path) -> Config:
 
     accounts = _parse_accounts(ledger_data, path)
     opening = _parse_opening(ledger_data, path)
+    conversions = _parse_conversions(ledger_data, path)
     for account in opening:
         rule = accounts.get(account)
         if rule is not None and rule.kind in {"flow", "securities"}:
@@ -228,5 +314,6 @@ def load_config(path: Path) -> Config:
         currency=currency,
         accounts=accounts,
         opening=opening,
+        conversions=conversions,
         debug=debug,
     )

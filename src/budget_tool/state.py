@@ -29,6 +29,21 @@ class EngineState:
     flow_events: list[FlowBookEvent]
     holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]]
     realized: dict[tuple[str, str, str, str], Decimal]
+    conversion_contracts: dict[tuple[str, ...], ConversionContract]
+
+
+@dataclass(frozen=True)
+class ConversionContract:
+    """一笔本金保全转换的买入侧合同。"""
+
+    key: tuple[str, ...]
+    symbol: str
+    holding_parts: tuple[
+        tuple[tuple[str, str, str, str, date, Decimal], Decimal], ...
+    ]
+    principal: tuple[tuple[str, Decimal], ...]
+    fee_fund: str
+    interest_fund: str
 
 
 @dataclass(frozen=True)

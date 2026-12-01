@@ -37,6 +37,18 @@ class AccountRule:
     debs: str | None = None
     payable: bool = True
     kind: str = "balance"
+    auto_draw: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConversionRule:
+    """本金保全型资产转换，例如国债逆回购。"""
+
+    symbols: tuple[str, ...]
+    match: tuple[str, ...]
+    fee_fund: str
+    interest_fund: str
+    start: date | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +67,7 @@ class Config:
     currency: str
     accounts: dict[str, AccountRule]
     opening: dict[tuple[str, str, str], Decimal]
+    conversions: tuple[ConversionRule, ...] = ()
     debug: bool = False
 
 
@@ -191,6 +204,7 @@ class FlowBookEvent:
     kind: str
     amount: Decimal
     source: Source | None = None
+    description: str = ""
 
 
 @dataclass(frozen=True)

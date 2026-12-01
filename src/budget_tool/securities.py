@@ -12,7 +12,7 @@ from .errors import RuleError
 from .ledger import Transaction
 from .legs import Leg, _account_kind, _add, _full, _signed
 from .model import FlowEvent
-from .state import EngineState
+from .state import ConversionContract, EngineState
 
 
 def _security_fund(config, leg: Leg) -> str:
@@ -199,6 +199,338 @@ def _cash_entries(
     return entries
 
 
+def _conversion_rule(config, security: Leg, transaction: Transaction):
+    symbol = security.currency
+    alternatives = {symbol}
+    if symbol.startswith("SEC_"):
+        alternatives.add(symbol[4:])
+    else:
+        alternatives.add(f"SEC_{symbol}")
+    for rule in config.conversions:
+        if rule.start is not None and transaction.date < rule.start:
+            continue
+        if any(item in alternatives for item in rule.symbols):
+            return rule
+    return None
+
+
+def _conversion_key(rule, transaction: Transaction) -> tuple[str, ...]:
+    """按配置顺序取第一个可用的匹配字段。"""
+
+    for field in rule.match:
+        value = transaction.meta.get(field)
+        if value is not None and str(value).strip() != "":
+            text = str(value).strip()
+            # 券商导出的合同号可能一边带前导零、一边不带。
+            if text.isdigit():
+                text = text.lstrip("0") or "0"
+            return (field, text)
+    fields = "/".join(rule.match)
+    raise RuleError(
+        "CONVERSION_MATCH_MISSING",
+        f"本金保全转换缺少匹配字段 `{fields}`",
+        f"在交易头补 `{fields}` 中的至少一个；买入和到期必须一致",
+    )
+
+
+def _record_fees(
+    fee_legs: list[Leg],
+    config,
+    state: EngineState,
+    transaction: Transaction,
+) -> tuple[Decimal, Decimal]:
+    fee_total = sum((fee.number for fee in fee_legs), Decimal("0"))
+    fee_default = Decimal("0")
+    for fee in fee_legs:
+        fee_slices = fee.explicit or _full(config.expense_category, fee.number)
+        for item, amount in zip(fee_slices, _signed(fee_slices, fee.number)):
+            state.expenses[(item.name, fee.currency)] += amount
+            state.events.append(
+                FlowEvent(
+                    transaction.date,
+                    "expense",
+                    item.name,
+                    fee.currency,
+                    amount,
+                    transaction.source,
+                )
+            )
+        for name in fee.tracking:
+            state.tracking[(name, fee.currency)] += fee.number
+            state.events.append(
+                FlowEvent(
+                    transaction.date,
+                    "tracking",
+                    name,
+                    fee.currency,
+                    fee.number,
+                    transaction.source,
+                )
+            )
+        if fee.explicit is None:
+            fee_default += fee.number
+    return fee_total, fee_default
+
+
+def _add_cash(
+    state: EngineState,
+    transaction: Transaction,
+    account: str,
+    fund: str,
+    currency: str,
+    amount: Decimal,
+) -> None:
+    _add(state.balances, account, fund, currency, amount)
+    state.actual[(account, currency)] += amount
+    state.allocation_events.append((transaction.date, fund, currency, -amount))
+
+
+def _apply_conversion(
+    legs: list[Leg],
+    transaction: Transaction,
+    config,
+    state: EngineState,
+    security_legs: list[Leg],
+    cash: Leg,
+    fee_legs: list[Leg],
+    income_legs: list[Leg],
+    rule,
+) -> tuple[Decimal, Decimal]:
+    """本金保全转换：自动扣款、记录合同，到期原路退回。"""
+
+    primary = security_legs[0]
+    for leg in security_legs:
+        if leg.cost_number is None or leg.cost_currency is None:
+            raise RuleError(
+                "CONVERSION_COST_MISSING",
+                "本金保全转换的证券腿没有成本",
+                "写 `{成本价 CNY}`",
+            )
+    principal = sum(
+        abs(leg.number) * leg.cost_number for leg in security_legs
+    )
+    fee_total, fee_default = _record_fees(fee_legs, config, state, transaction)
+    cash_rule = config.accounts.get(cash.account)
+    if cash_rule is None or not cash_rule.auto_draw:
+        raise RuleError(
+            "CONVERSION_AUTO_DRAW_MISSING",
+            "本金保全转换需要给现金账户配置 auto_draw",
+            f"在 `ledger.accounts.{cash.account}.auto_draw` 写扣款优先级",
+        )
+    if cash.explicit is not None:
+        raise RuleError(
+            "CONVERSION_EXPLICIT_UNSUPPORTED",
+            "本金保全转换暂不支持现金腿显式 fund",
+            "去掉现金腿的 fund，让工具自动扣款；或改成普通证券交易",
+        )
+    key = _conversion_key(rule, transaction)
+    if primary.number > 0:
+        if cash.number >= 0:
+            raise RuleError(
+                "CONVERSION_AMOUNT_MISMATCH",
+                "本金保全转换买入的现金腿必须是流出",
+                "检查现金腿方向",
+            )
+        cash_out = -cash.number
+        if cash_out != principal + fee_total:
+            raise RuleError(
+                "CONVERSION_AMOUNT_MISMATCH",
+                "本金保全转换的现金支出不等于本金+手续费",
+                f"现金支出 {cash_out}，本金 {principal}，手续费 {fee_total}",
+            )
+        if key in state.conversion_contracts:
+            raise RuleError(
+                "CONVERSION_CONTRACT_DUPLICATE",
+                "同一匹配键的本金保全转换合同已经存在",
+                "检查合同号是否重复",
+            )
+        # 手续费先扣，避免费用基金被本金全部占用。
+        fee_fund = rule.fee_fund
+        fee_available = state.balances.get(
+            (cash.account, fee_fund, cash.currency), Decimal("0")
+        )
+        if fee_available < fee_total:
+            raise RuleError(
+                "CONVERSION_FEE_INSUFFICIENT",
+                f"手续费基金 `{fee_fund}` 余额不足以支付 {fee_total}",
+                f"先补足 `{cash.account}` 的 `{fee_fund}`",
+            )
+        if fee_total:
+            _add_cash(state, transaction, cash.account, fee_fund, cash.currency, -fee_total)
+        remaining = principal
+        composition: list[tuple[str, Decimal]] = []
+        for fund in cash_rule.auto_draw:
+            if remaining <= 0:
+                break
+            available = state.balances.get(
+                (cash.account, fund, cash.currency), Decimal("0")
+            )
+            take = min(available, remaining)
+            if take <= 0:
+                continue
+            _add_cash(state, transaction, cash.account, fund, cash.currency, -take)
+            composition.append((fund, take))
+            remaining -= take
+        if remaining != 0:
+            raise RuleError(
+                "CONVERSION_DRAW_INSUFFICIENT",
+                "本金保全转换自动扣款余额不足",
+                f"还差 {remaining}；检查 auto_draw 顺序和现金余额",
+            )
+        holding_parts: list[
+            tuple[tuple[str, str, str, str, date, Decimal], Decimal]
+        ] = []
+        for leg in security_legs:
+            leg_quantity = abs(leg.number)
+            leg_cost = leg_quantity * leg.cost_number
+            security_fund = _security_fund(config, leg)
+            holding_key = (
+                leg.account,
+                leg.currency,
+                security_fund,
+                leg.cost_currency,
+                leg.cost_date or transaction.date,
+                leg.cost_number,
+            )
+            old_quantity, old_cost = state.holdings.get(
+                holding_key, (Decimal("0"), Decimal("0"))
+            )
+            state.holdings[holding_key] = (
+                old_quantity + leg_quantity,
+                old_cost + leg_cost,
+            )
+            holding_parts.append((holding_key, leg_quantity))
+        state.conversion_contracts[key] = ConversionContract(
+            key=key,
+            symbol=primary.currency,
+            holding_parts=tuple(holding_parts),
+            principal=tuple(composition),
+            fee_fund=rule.fee_fund,
+            interest_fund=rule.interest_fund,
+        )
+        return Decimal("0"), fee_default
+
+    # 到期：按合同还本金，利息单独进 interest_fund。
+    contract = state.conversion_contracts.pop(key, None)
+    if contract is None:
+        raise RuleError(
+            "CONVERSION_CONTRACT_MISSING",
+            "找不到匹配的本金保全转换合同",
+            "确认到期交易的匹配字段与买入一致，且买入交易已处理",
+        )
+    if cash.number <= 0:
+        raise RuleError(
+            "CONVERSION_AMOUNT_MISMATCH",
+            "本金保全转换到期的现金腿必须是流入",
+            "检查现金腿方向",
+        )
+    cash_in = cash.number
+    expected_interest = cash_in + fee_total - principal
+    income_total = sum((income.number for income in income_legs), Decimal("0"))
+    gain = -income_total
+    if abs(gain - expected_interest) > Decimal("0.005"):
+        raise RuleError(
+            "CONVERSION_INTEREST_MISMATCH",
+            "本金保全转换的利息和现金流入不相等",
+            f"利息 {gain}，按本金计算应得 {expected_interest}",
+        )
+    if principal != sum((amount for _fund, amount in contract.principal), Decimal("0")):
+        raise RuleError(
+            "CONVERSION_PRINCIPAL_MISMATCH",
+            "到期本金与合同记录不一致",
+            "检查到期证券数量/成本是否和买入一致",
+        )
+    maturity_parts: dict[
+        tuple[str, str, str, str, date, Decimal], Decimal
+    ] = {}
+    for leg in security_legs:
+        if leg.cost_number is None or leg.cost_currency is None:
+            raise RuleError(
+                "CONVERSION_COST_MISSING",
+                "到期证券腿没有成本",
+                "每条证券腿都写成本",
+            )
+        security_fund = _security_fund(config, leg)
+        part_key = (
+            leg.account,
+            leg.currency,
+            security_fund,
+            leg.cost_currency,
+            leg.cost_date or transaction.date,
+            leg.cost_number,
+        )
+        maturity_parts[part_key] = maturity_parts.get(
+            part_key, Decimal("0")
+        ) + abs(leg.number)
+    for holding_key, contract_quantity in contract.holding_parts:
+        if holding_key[0] != primary.account or holding_key[1] != primary.currency:
+            raise RuleError(
+                "CONVERSION_CONTRACT_MISMATCH",
+                "到期证券与合同记录的证券不一致",
+                "检查证券代码和账户",
+            )
+        if maturity_parts.get(holding_key) != contract_quantity:
+            raise RuleError(
+                "CONVERSION_HOLDING_MISSING",
+                "到期证券持仓数量和合同不一致",
+                "检查买入和到期数量",
+            )
+        old_quantity, old_cost = state.holdings.get(
+            holding_key, (Decimal("0"), Decimal("0"))
+        )
+        if old_quantity < contract_quantity:
+            raise RuleError(
+                "CONVERSION_HOLDING_MISSING",
+                "到期证券持仓不足",
+                "检查买入和到期数量",
+            )
+        new_quantity = old_quantity - contract_quantity
+        if new_quantity == 0:
+            state.holdings.pop(holding_key, None)
+        else:
+            unit_cost = old_cost / old_quantity if old_quantity else Decimal("0")
+            state.holdings[holding_key] = (
+                new_quantity,
+                old_cost - unit_cost * contract_quantity,
+            )
+    for fund, amount in contract.principal:
+        _add_cash(state, transaction, cash.account, fund, cash.currency, amount)
+    if expected_interest:
+        _add_cash(
+            state, transaction, cash.account, rule.interest_fund, cash.currency,
+            expected_interest,
+        )
+    if fee_total:
+        _add_cash(
+            state, transaction, cash.account, contract.fee_fund, cash.currency,
+            -fee_total,
+        )
+    if expected_interest:
+        income_subject = config.income_category
+        if income_legs and income_legs[0].explicit:
+            income_subject = income_legs[0].explicit[0].name
+        state.events.append(
+            FlowEvent(
+                transaction.date,
+                "income",
+                income_subject,
+                cash.currency,
+                expected_interest,
+                transaction.source,
+            )
+        )
+    realized_key = (
+        primary.account,
+        primary.currency,
+        contract.holding_parts[0][0][2],
+        config.currency,
+    )
+    state.realized[realized_key] = (
+        state.realized.get(realized_key, Decimal("0")) + expected_interest
+    )
+    return Decimal("0"), fee_default
+
+
 def _apply_securities(
     legs: list[Leg],
     transaction: Transaction,
@@ -280,6 +612,26 @@ def _apply_securities(
             "证券分录没有报告币种成本",
             "每条证券腿都写 `{成本价 CNY}`",
         )
+    conversion = _conversion_rule(config, security, transaction)
+    if conversion is not None and all(cash.explicit is None for cash in cash_legs):
+        if len(cash_legs) != 1:
+            raise RuleError(
+                "CONVERSION_SHAPE_UNSUPPORTED",
+                "本金保全转换当前只支持一腿现金",
+                "把现金腿合并成一腿",
+            )
+        return _apply_conversion(
+            legs,
+            transaction,
+            config,
+            state,
+            security_legs,
+            cash_legs[0],
+            fee_legs,
+            income_legs,
+            conversion,
+        )
+
     funds = [_security_fund(config, leg) for leg in security_legs]
     prices = {leg.price_number for leg in security_legs if leg.price_number is not None}
     if len(prices) > 1:

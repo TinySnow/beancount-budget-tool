@@ -296,6 +296,7 @@ def compute(
     *,
     collect_all: bool = False,
     trace: list[BalanceTrace] | None = None,
+    flow_trace: list[FlowBookEvent] | None = None,
 ) -> Analysis:
     """读入三份输入，算出月报或发薪周期报告。
 
@@ -363,6 +364,7 @@ def compute(
         flow_events=[],
         holdings={},
         realized={},
+        conversion_contracts={},
     )
     balances = state.balances
     actual = state.actual
@@ -468,6 +470,9 @@ def compute(
             )
             if not collect_all:
                 break
+
+    if flow_trace is not None:
+        flow_trace.extend(state.flow_events)
 
     for boundary in pending_boundaries:
         snapshots[boundary] = dict(balances)

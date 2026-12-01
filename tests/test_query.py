@@ -189,3 +189,70 @@ def test_query_flow_accepts_exact_dates(tmp_path: Path) -> None:
     assert result.opening[0].balance == Decimal("100")
     assert len(result.changes) == 1
     assert result.changes[0].amount == Decimal("-10")
+
+
+def test_query_flow_for_flow_account(tmp_path: Path) -> None:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Cash CNY
+            2026-01-01 open Assets:Fund CNY
+            2026-01-01 open Equity:Init CNY
+
+            2026-02-28 * "期初"
+              Assets:Cash 1000 CNY
+              Equity:Init -1000 CNY
+
+            2026-03-10 * "申购"
+              Assets:Fund 100 CNY
+                fund: "投资"
+              Assets:Cash -100 CNY
+                fund: "投资"
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        """\
+ledger:
+  path: main.bean
+  cutover: '2026-03-01'
+  accounts:
+    Assets:Fund:
+      kind: flow
+      fund: 投资
+    Assets:Cash:
+      kind: balance
+      fund: 投资
+  opening:
+    Assets:Cash:
+      CNY:
+        投资: '1000'
+budgets: budget.yml
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+  income_category: 自由资金
+cycle:
+  mode: month
+report:
+  currency: CNY
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text("periods:\n  '2026-03': {}\n", encoding="utf-8")
+
+    result = query_flow(
+        tmp_path / "config.yml",
+        "2026-03",
+        "2026-03",
+        subject="投资",
+        account="Assets:Fund",
+    )
+
+    assert isinstance(result, QueryFlowResult)
+    assert len(result.changes) == 1
+    assert result.changes[0].amount == Decimal("100")
+    assert result.closing[0].balance == Decimal("100")

@@ -11,7 +11,7 @@ from pathlib import Path
 from .audit import pending_text
 from .engine import compute
 from .errors import InputError
-from .model import Analysis, Source
+from .model import Analysis, FlowBookEvent, Source
 from .state import BalanceTrace
 
 
@@ -101,15 +101,32 @@ def query_flow(
     if order not in {"asc", "desc"}:
         raise InputError("`--order` 只能是 asc 或 desc")
     trace: list[BalanceTrace] = []
+    flow_trace: list[FlowBookEvent] = []
     analysis = compute(
         config_path,
         target_month,
         trace=trace,
+        flow_trace=flow_trace,
         collect_all=True,
     )
     query_end = min(end, analysis.as_of)
     if query_end < start:
         raise InputError("查询区间还没有账本数据")
+
+    account_rule = analysis.config.accounts.get(account) if account else None
+    if account is not None and account_rule is not None and account_rule.kind == "flow":
+        return _query_flow_book(
+            analysis,
+            flow_trace,
+            start,
+            query_end,
+            from_month,
+            to_month,
+            subject,
+            account,
+            currency,
+            order,
+        )
 
     opening: dict[tuple[str, str, str], Decimal] = {}
 
@@ -187,6 +204,105 @@ def query_flow(
         to_month=to_month,
         start=start,
         end=query_end,
+        subject=subject,
+        account=account,
+        currency=currency,
+        order=order,
+        opening=opening_rows,
+        changes=tuple(changes),
+        closing=closing,
+        ledger_source=None,
+        analysis=analysis,
+    )
+
+
+def _query_flow_book(
+    analysis,
+    flow_trace: list[FlowBookEvent],
+    start: date,
+    end: date,
+    from_month: str,
+    to_month: str,
+    subject: str | None,
+    account: str | None,
+    currency: str | None,
+    order: str,
+) -> QueryFlowResult:
+    """flow 账户查累计申赎流水，而不是 balance 余额。"""
+
+    opening: dict[tuple[str, str, str], Decimal] = {}
+    changes: list[QueryFlowRow] = []
+    for event in flow_trace:
+        if not _matches(
+            event.account, event.subject, event.currency, account, subject, currency
+        ):
+            continue
+        signed = event.amount if event.kind == "purchase" else -event.amount
+        key = (event.account, event.subject, event.currency)
+        if event.date < start:
+            opening[key] = opening.get(key, Decimal("0")) + signed
+            continue
+        if event.date > end:
+            continue
+        opening.setdefault(key, Decimal("0"))
+    balances = dict(opening)
+    for event in flow_trace:
+        if event.date < start or event.date > end:
+            continue
+        if not _matches(
+            event.account, event.subject, event.currency, account, subject, currency
+        ):
+            continue
+        signed = event.amount if event.kind == "purchase" else -event.amount
+        key = (event.account, event.subject, event.currency)
+        balances[key] = balances.get(key, Decimal("0")) + signed
+        changes.append(
+            QueryFlowRow(
+                date=event.date,
+                account=event.account,
+                subject=event.subject,
+                currency=event.currency,
+                amount=signed,
+                balance=balances[key],
+                description=event.description,
+                source=str(event.source) if event.source is not None else "—",
+            )
+        )
+    opening_rows = tuple(
+        QueryFlowRow(
+            date=start,
+            account=acct,
+            subject=subj,
+            currency=cur,
+            amount=Decimal("0"),
+            balance=amount,
+            description="期初",
+            source="—",
+        )
+        for (acct, subj, cur), amount in sorted(opening.items())
+        if amount != 0
+    )
+    if order == "desc":
+        changes.reverse()
+    closing = tuple(
+        QueryFlowRow(
+            date=end,
+            account=acct,
+            subject=subj,
+            currency=cur,
+            amount=Decimal("0"),
+            balance=amount,
+            description="期末",
+            source="—",
+        )
+        for (acct, subj, cur), amount in sorted(balances.items())
+        if amount != 0
+    )
+    return QueryFlowResult(
+        from_month=from_month,
+        to_month=to_month,
+        start=start,
+        end=end,
         subject=subject,
         account=account,
         currency=currency,

@@ -381,6 +381,7 @@ def handle_flow_transaction(
                     kind=kind,
                     amount=amount,
                     source=transaction.source,
+                    description=f"{transaction.payee} {transaction.narration}".strip(),
                 )
             )
     elif extra is not None and h_slices[0].name == flow_slices[0].name:
@@ -426,6 +427,8 @@ def handle_flow_transaction(
                 currency=flow_posting.currency,
                 kind=kind,
                 amount=amount,
+                source=transaction.source,
+                description=f"{transaction.payee} {transaction.narration}".strip(),
             )
         )
     elif extra is not None:
@@ -486,6 +489,8 @@ def handle_flow_transaction(
                 currency=flow_posting.currency,
                 kind=kind,
                 amount=flow_slice.amount,
+                source=transaction.source,
+                description=f"{transaction.payee} {transaction.narration}".strip(),
             )
         )
     else:

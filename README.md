@@ -73,7 +73,7 @@ TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
 - `budget-tool tui`：月报、待审清单、账本/配置热更新；
 - `budget-tool issues`：直接输出待审文件和行号，巡检模式会继续扫完全部交易；
 - `budget-tool export`：导出稳定 JSON；
-- `budget-tool query flow`：按预算科目/账户查询区间流水，带期初、逐笔变动、变动后余额和账本来源；默认最新在前，`--order asc` 可正序；`--from/--to` 支持月份或精确日期；待审时也能查询，但会标明“待审诊断”；
+- `budget-tool query flow`：按预算科目/账户查询区间流水，带期初、逐笔变动、变动后余额和账本来源；默认最新在前，`--order asc` 可正序；`--from/--to` 支持月份或精确日期；待审时也能查询，但会标明“待审诊断”；`kind: flow` 账户用 `--account` 可查累计申赎流水；
 - `budget-tool compare`：把新工具和 v6 的月度 JSON 做规范化对比；
 - 报告增加“本期流量”（带账本 `文件:行号` 来源）、“本期收入”、“本期消费”占比/合计、“警告”（负余额、限额超支、现金缺口、用途不一致转移）和“外币分区（原币）”；
 - 多用途资产腿必须显式 fund，否则报 `FUND_SOURCE_AMBIGUOUS`；
@@ -96,6 +96,40 @@ python3.14 -m venv .venv
 .venv/bin/budget-tool compare --config real/config.yml --v6-dir /tmp/v6-json \
   --from 2023-08 --to 2026-06
 .venv/bin/pytest -q
+```
+
+## 本金保全型资产转换（可选）
+
+逆回购、短期现金管理产品这类“现金 → 资产 → 现金”的交易，可以开启本金保全模式：买入时自动从多个用途扣款，到期按原用途退回本金，利息单独进指定用途。
+
+```yaml
+ledger:
+  accounts:
+    Assets:Invest-投资:证券:银河证券:人民币资产:
+      kind: balance
+      payable: false
+      fund: 投资
+      auto_draw: [投资, 额外储蓄, 留存资金贷款]
+  conversions:
+    - symbols: [SEC_131810, SEC_204001]
+      match: [agreementNumber]
+      fee_fund: 投资
+      interest_fund: 投资
+      start: '2026-08-01'
+```
+
+规则：
+
+- 只对 `symbols` 里的证券生效；
+- 现金腿不写 fund 时按 `auto_draw` 顺序扣本金；
+- `fee_fund` 优先扣手续费；
+- 买入和到期用 `match` 中的第一个可用 metadata 匹配合同；
+- 到期本金原样退回，利息进 `interest_fund`；
+- 匹配不到合同、扣款不足、利息不符都会待审；
+- `start` 之后的交易才启用；开启时不要有跨越 `start` 的未到期合同。
+
+```yaml
+# 默认不开启；不配置 conversions 时，证券现金腿仍必须显式写 fund。
 ```
 
 流水账户示例：
