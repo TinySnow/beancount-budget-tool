@@ -54,6 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
     flow.add_argument("--account", help="会计科目，例如 Assets:Bank:...")
     flow.add_argument("--currency", help="币种，例如 CNY")
     flow.add_argument("--format", choices=("text", "json"), default="text")
+    flow.add_argument(
+        "--order", choices=("asc", "desc"), default="desc",
+        help="流水排序，默认 desc（最新在前）",
+    )
 
     tui = subparsers.add_parser("tui", help="打开只读终端界面；账本变化会自动重算")
     tui.add_argument("--config", required=True, type=Path, help="config.yml 路径")
@@ -115,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
                 account=args.account,
                 currency=args.currency,
                 output_format=args.format,
+                order=args.order,
             )
         if args.command == "tui":
             from .tui import current_month, run_tui

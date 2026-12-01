@@ -73,9 +73,25 @@ def test_query_flow_subject_across_accounts(tmp_path: Path) -> None:
     assert sum(row.balance for row in result.opening) == Decimal("1000")
     assert len(result.changes) == 3
     assert sum(row.balance for row in result.closing) == Decimal("990")
-    assert "Assets:Bank" in result.changes[0].account
+    assert result.changes[0].date.isoformat() == "2026-03-10"
+    assert result.changes[-1].date.isoformat() == "2026-03-05"
+    assert any("Assets:Bank" in row.account for row in result.changes)
     assert "main.bean:" in result.changes[0].source
     assert "【期初】" in render_flow_text(result)
+
+
+def test_query_flow_can_sort_ascending(tmp_path: Path) -> None:
+    result = query_flow(
+        _write_case(tmp_path),
+        "2026-03",
+        "2026-03",
+        subject="生活费",
+        order="asc",
+    )
+
+    assert isinstance(result, QueryFlowResult)
+    assert result.order == "asc"
+    assert result.changes[0].date.isoformat() == "2026-03-05"
 
 
 def test_query_flow_can_filter_account(tmp_path: Path) -> None:

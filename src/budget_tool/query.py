@@ -36,6 +36,7 @@ class QueryFlowResult:
     subject: str | None
     account: str | None
     currency: str | None
+    order: str
     opening: tuple[QueryFlowRow, ...]
     changes: tuple[QueryFlowRow, ...]
     closing: tuple[QueryFlowRow, ...]
@@ -85,6 +86,7 @@ def query_flow(
     subject: str | None = None,
     account: str | None = None,
     currency: str | None = None,
+    order: str = "desc",
 ) -> QueryFlowResult | object:
     """查询某个用途/账户在区间内的逐笔余额变化。
 
@@ -96,6 +98,8 @@ def query_flow(
     target_month = to_month[:7] if len(to_month) == 10 else to_month
     if start > end:
         raise InputError("`--from` 不能晚于 `--to`")
+    if order not in {"asc", "desc"}:
+        raise InputError("`--order` 只能是 asc 或 desc")
     trace: list[BalanceTrace] = []
     analysis = compute(
         config_path,
@@ -163,6 +167,8 @@ def query_flow(
                 source=str(item.source) if item.source is not None else "—",
             )
         )
+    if order == "desc":
+        changes.reverse()
     closing = tuple(
         QueryFlowRow(
             date=query_end,
@@ -184,6 +190,7 @@ def query_flow(
         subject=subject,
         account=account,
         currency=currency,
+        order=order,
         opening=opening_rows,
         changes=tuple(changes),
         closing=closing,
@@ -288,6 +295,7 @@ def run_flow_query(
     account: str | None,
     currency: str | None,
     output_format: str,
+    order: str = "desc",
 ) -> int:
     if not subject and not account:
         raise InputError("query flow 至少需要 --subject 或 --account")
@@ -298,6 +306,7 @@ def run_flow_query(
         subject=subject,
         account=account,
         currency=currency,
+        order=order,
     )
     if not isinstance(result, QueryFlowResult):
         print(pending_text(result), end="")
