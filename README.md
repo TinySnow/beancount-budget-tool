@@ -72,7 +72,7 @@ TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
 - `budget-tool tui`：月报、待审清单、账本/配置热更新；
 - `budget-tool issues`：直接输出待审文件和行号，巡检模式会继续扫完全部交易；
 - `budget-tool export`：导出稳定 JSON；
-- `budget-tool query flow`：按预算科目/账户查询区间流水，带期初、逐笔变动、变动后余额和账本来源；
+- `budget-tool query flow`：按预算科目/账户查询区间流水，带期初、逐笔变动、变动后余额和账本来源；`--from/--to` 支持月份或精确日期；待审时也能查询，但会标明“待审诊断”；
 - `budget-tool compare`：把新工具和 v6 的月度 JSON 做规范化对比；
 - 报告增加“本期流量”（带账本 `文件:行号` 来源）、“本期收入”、“本期消费”占比/合计、“警告”（负余额、限额超支、现金缺口、用途不一致转移）和“外币分区（原币）”；
 - 多用途资产腿必须显式 fund，否则报 `FUND_SOURCE_AMBIGUOUS`；
@@ -91,7 +91,7 @@ python3.14 -m venv .venv
 .venv/bin/budget-tool tui --config real/config.yml --month 2026-06
 .venv/bin/budget-tool export --config real/config.yml --month 2026-06
 .venv/bin/budget-tool query flow --config real/config.yml \
-  --from 2026-06 --to 2026-06 --subject 生活费
+  --from 2026-06-01 --to 2026-06-30 --subject 生活费
 .venv/bin/budget-tool compare --config real/config.yml --v6-dir /tmp/v6-json \
   --from 2023-08 --to 2026-06
 .venv/bin/pytest -q

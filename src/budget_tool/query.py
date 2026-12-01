@@ -11,7 +11,7 @@ from pathlib import Path
 from .audit import pending_text
 from .engine import compute
 from .errors import InputError
-from .model import Source
+from .model import Analysis, Source
 from .state import BalanceTrace
 
 
@@ -40,20 +40,25 @@ class QueryFlowResult:
     changes: tuple[QueryFlowRow, ...]
     closing: tuple[QueryFlowRow, ...]
     ledger_source: Source | None
+    analysis: Analysis | None = None
 
 
-def _month_start(month: str) -> date:
+def _start_date(value: str) -> date:
     try:
-        year, number = (int(part) for part in month.split("-", 1))
+        if len(value) == 10:
+            return date.fromisoformat(value)
+        year, number = (int(part) for part in value.split("-", 1))
         return date(year, number, 1)
     except (ValueError, TypeError) as exc:
-        raise InputError("`--from/--to` 必须是 YYYY-MM") from exc
+        raise InputError("`--from/--to` 必须是 YYYY-MM 或 YYYY-MM-DD") from exc
 
 
-def _month_end(month: str) -> date:
+def _end_date(value: str) -> date:
     from calendar import monthrange
 
-    start = _month_start(month)
+    if len(value) == 10:
+        return date.fromisoformat(value)
+    start = _start_date(value)
     return date(start.year, start.month, monthrange(start.year, start.month)[1])
 
 
@@ -86,19 +91,18 @@ def query_flow(
     返回 `Analysis` 表示待审，调用方只展示待审原因，不展示数字。
     """
 
-    start = _month_start(from_month)
-    end = _month_end(to_month)
+    start = _start_date(from_month)
+    end = _end_date(to_month)
+    target_month = to_month[:7] if len(to_month) == 10 else to_month
     if start > end:
         raise InputError("`--from` 不能晚于 `--to`")
     trace: list[BalanceTrace] = []
     analysis = compute(
         config_path,
-        to_month,
+        target_month,
         trace=trace,
         collect_all=True,
     )
-    if analysis.status != "certified":
-        return analysis
     query_end = min(end, analysis.as_of)
     if query_end < start:
         raise InputError("查询区间还没有账本数据")
@@ -184,6 +188,7 @@ def query_flow(
         changes=tuple(changes),
         closing=closing,
         ledger_source=None,
+        analysis=analysis,
     )
 
 
@@ -191,12 +196,17 @@ def _money(value: Decimal) -> str:
     return format(value, "f")
 
 
-def render_flow_text(result: QueryFlowResult) -> str:
+def render_flow_text(result: QueryFlowResult, *, diagnostic: bool = False) -> str:
     title = result.subject or result.account or "全部"
     lines = [
         f"{result.start:%Y-%m-%d} ~ {result.end:%Y-%m-%d}  流水：{title}",
-        "",
     ]
+    if diagnostic:
+        lines.append(
+            "待审诊断：以下流水来自未通过校验的计算，只用于定位问题，"
+            "不能作为月报结论。"
+        )
+    lines.append("")
     if result.opening:
         lines.append("【期初】")
         for row in result.opening:
@@ -254,6 +264,15 @@ def result_to_dict(result: QueryFlowResult) -> dict:
         "subject": result.subject,
         "account": result.account,
         "currency": result.currency,
+        "status": result.analysis.status if result.analysis is not None else "certified",
+        "issues": [
+            {
+                "code": issue.code,
+                "source": str(issue.at) if issue.at is not None else None,
+                "problem": issue.problem,
+            }
+            for issue in (result.analysis.issues if result.analysis is not None else ())
+        ],
         "opening": rows(result.opening),
         "changes": rows(result.changes),
         "closing": rows(result.closing),
@@ -283,8 +302,12 @@ def run_flow_query(
     if not isinstance(result, QueryFlowResult):
         print(pending_text(result), end="")
         return 1
+    pending = result.analysis is not None and result.analysis.status == "pending"
     if output_format == "json":
         print(json.dumps(result_to_dict(result), ensure_ascii=False, indent=2))
     else:
-        print(render_flow_text(result), end="")
-    return 0
+        if pending:
+            print(pending_text(result.analysis), end="")
+            print()
+        print(render_flow_text(result, diagnostic=pending), end="")
+    return 1 if pending else 0
