@@ -34,6 +34,7 @@ from .model import (
     CapInfo,
     DebtRow,
     ExpenseRow,
+    FlowBookEvent,
     FlowBookRow,
     FlowEvent,
     Issue,
