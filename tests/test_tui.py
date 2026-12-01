@@ -105,23 +105,23 @@ report:
             assert app._sections[0][0] == "总览"
             visible = [binding for binding in app.BINDINGS if binding.show]
             assert any(
-                binding.key_display == "↑/↓"
+                binding.key_display == "←/→"
                 and binding.description == "切换分区"
                 for binding in visible
             )
             assert any(
-                binding.key_display == "←/→"
+                binding.key_display == "[/]"
                 and binding.description == "切换月份"
                 for binding in visible
             )
-            assert not any(binding.key in {"up", "left"} for binding in visible)
-            await pilot.press("down")
-            assert app._section_index == 1
-            await pilot.press("up")
-            assert app._section_index == 0
+            assert not any(binding.key in {"up", "down", "left", "["} for binding in visible)
             await pilot.press("right")
-            assert app.month == "2026-04"
+            assert app._section_index == 1
             await pilot.press("left")
+            assert app._section_index == 0
+            await pilot.press("]")
+            assert app.month == "2026-04"
+            await pilot.press("[")
             assert app.month == "2026-03"
 
     asyncio.run(scenario())

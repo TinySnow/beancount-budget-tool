@@ -87,15 +87,15 @@ class BudgetTui(App):
         Binding("q", "quit", "退出"),
         Binding("r", "reload", "重算"),
         Binding("p", "toggle_pending", "报告/待审"),
-        Binding("up", "prev_section", "", show=False),
+        Binding("left", "prev_section", "", show=False),
         Binding(
-            "down", "next_section", "切换分区", key_display="↑/↓"
+            "right", "next_section", "切换分区", key_display="←/→"
+        ),
+        Binding("[", "prev_month", "", show=False),
+        Binding(
+            "]", "next_month", "切换月份", key_display="[/]"
         ),
         Binding("c", "toggle_cycle", "自然月/工资周期"),
-        Binding("left", "prev_month", "", show=False),
-        Binding(
-            "right", "next_month", "切换月份", key_display="←/→"
-        ),
     ]
 
     def __init__(self, config_path: Path, month: str | None = None) -> None:
