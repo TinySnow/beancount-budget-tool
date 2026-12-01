@@ -124,4 +124,17 @@ report:
             await pilot.press("[")
             assert app.month == "2026-03"
 
+            # 从待审界面查询流水，Esc 后回到待审。
+            app._show_pending = True
+            app._update_view()
+            await pilot.press("f")
+            app.query_one("#flow-input").value = "生活费"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app._show_query
+            assert "流水：生活费" in app._query_text
+            await pilot.press("escape")
+            assert not app._show_query
+            assert app._show_pending
+
     asyncio.run(scenario())

@@ -10,7 +10,7 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.binding import Binding
-from textual.widgets import Footer, Header, Static
+from textual.widgets import Footer, Header, Input, Static
 
 from .audit import certified_text, pending_text
 from .config import load_config
@@ -82,11 +82,14 @@ class BudgetTui(App):
     Screen { layout: vertical; }
     #main-pane { height: 1fr; border: solid $accent; }
     #body { padding: 1 2; width: 100%; }
+    #flow-input { display: none; }
     """
     BINDINGS = [
         Binding("q", "quit", "退出"),
         Binding("r", "reload", "重算"),
         Binding("p", "toggle_pending", "报告/待审"),
+        Binding("f", "query_flow", "查流水"),
+        Binding("escape", "close_query", "关闭查询", show=False),
         Binding("left", "prev_section", "", show=False),
         Binding(
             "right", "next_section", "切换分区", key_display="←/→"
@@ -110,11 +113,18 @@ class BudgetTui(App):
         self._pending = "载入中…"
         self._sections: tuple[tuple[str, str], ...] = ()
         self._section_index = 0
+        self._show_query = False
+        self._query_text = ""
+        self._query_subject = ""
+        self._query_start: date | None = None
+        self._query_end: date | None = None
+        self._query_return_pending = False
 
     def compose(self) -> ComposeResult:
         yield Header()
         with VerticalScroll(id="main-pane"):
             yield Static("载入中…", id="body", markup=False)
+        yield Input(placeholder="预算科目，例如 生活费；回车查询，Esc 返回", id="flow-input")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -182,6 +192,8 @@ class BudgetTui(App):
             return
 
         status = "已认证" if analysis.status == "certified" else "待审"
+        self._query_start = analysis.period_start
+        self._query_end = analysis.as_of
         self.sub_title = f"{self.month} · {status}"
         self._report = render(analysis)
         old_section = (
@@ -211,7 +223,10 @@ class BudgetTui(App):
 
     def _update_view(self) -> None:
         section_title = ""
-        if self._show_pending:
+        if self._show_query:
+            text = self._query_text
+            view = f"流水 · {self._query_subject}"
+        elif self._show_pending:
             text = self._pending
             view = "待审"
         elif self._sections:
@@ -224,11 +239,66 @@ class BudgetTui(App):
         mode = "工资周期" if self._salary_cycle else "自然月"
         self.sub_title = f"{self.month} · {mode} · {self._status or '载入中'} · {view}"
 
+    def action_query_flow(self) -> None:
+        self._query_return_pending = self._show_pending
+        input_widget = self.query_one("#flow-input", Input)
+        input_widget.display = True
+        input_widget.focus()
+
+    def _run_query(self, text: str) -> None:
+        subject = text.strip()
+        if not subject:
+            self.action_close_query()
+            return
+        if self._query_start is None or self._query_end is None:
+            return
+        from .query import QueryFlowResult, query_flow, render_flow_text
+
+        try:
+            result = query_flow(
+                self.config_path,
+                self._query_start.isoformat(),
+                self._query_end.isoformat(),
+                subject=subject,
+            )
+        except InputError as error:
+            self._query_text = f"查询失败：{error}"
+        else:
+            if isinstance(result, QueryFlowResult):
+                pending = (
+                    result.analysis is not None
+                    and result.analysis.status == "pending"
+                )
+                self._query_text = render_flow_text(result, diagnostic=pending)
+            else:
+                self._query_text = "查询失败：没有可用结果"
+        self._show_query = True
+        self._query_subject = subject
+        self.query_one("#flow-input", Input).display = False
+        self.query_one("#main-pane").focus()
+        self._update_view()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "flow-input":
+            return
+        self._run_query(event.value)
+
+    def action_close_query(self, keep_text: bool = False) -> None:
+        input_widget = self.query_one("#flow-input", Input)
+        input_widget.display = False
+        if not keep_text:
+            input_widget.value = ""
+        self._show_query = False
+        self._show_pending = self._query_return_pending
+        self.query_one("#main-pane").focus()
+        self._update_view()
+
     def action_reload(self) -> None:
         self._snapshot = _snapshot(self.config_path)
         self.refresh_view()
 
     def action_toggle_pending(self) -> None:
+        self._show_query = False
         self._show_pending = not self._show_pending
         self._update_view()
 
