@@ -615,3 +615,36 @@ def render(analysis: Analysis) -> str:
     if analysis.status == "pending":
         return _render_pending(analysis)
     return _render_report(analysis)
+
+
+def report_sections(analysis: Analysis) -> tuple[tuple[str, str], ...]:
+    """把已认证报告拆成（标题，正文）分区；总览包含报告头。"""
+
+    text = _render_report(analysis)
+    lines = text.splitlines()
+    header: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    current: list[str] | None = None
+    current_title = ""
+    for line in lines:
+        if line.startswith("【") and line.endswith("】"):
+            if current is not None:
+                sections.append((current_title, current))
+            elif header:
+                # 报告头保持单独处理，总览分区包含它。
+                pass
+            current_title = line[1:-1]
+            current = [line]
+        elif current is None:
+            header.append(line)
+        else:
+            current.append(line)
+    if current is not None:
+        sections.append((current_title, current))
+    result: list[tuple[str, str]] = []
+    for title, body in sections:
+        if title == "总览":
+            result.append((title, "\n".join(header + body).strip("\n")))
+        else:
+            result.append((title, "\n".join(body).strip("\n")))
+    return tuple(result)

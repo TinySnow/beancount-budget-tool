@@ -17,7 +17,7 @@ from .engine import compute
 from .errors import InputError
 from .periods import cap_at, cycle_at
 from .plan import load_plan
-from .report import render
+from .report import render, report_sections
 
 
 def month_shift(month: str, delta: int) -> str:
@@ -86,6 +86,8 @@ class BudgetTui(App):
         ("q", "quit", "退出"),
         ("r", "reload", "重算"),
         ("p", "toggle_pending", "报告/待审"),
+        ("]", "next_section", "下一分区"),
+        ("[", "prev_section", "上一分区"),
         ("c", "toggle_cycle", "自然月/工资周期"),
         ("left", "prev_month", "上月"),
         ("right", "next_month", "下月"),
@@ -101,6 +103,8 @@ class BudgetTui(App):
         self._status = ""
         self._report = "载入中…"
         self._pending = "载入中…"
+        self._sections: tuple[tuple[str, str], ...] = ()
+        self._section_index = 0
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -175,6 +179,21 @@ class BudgetTui(App):
         status = "已认证" if analysis.status == "certified" else "待审"
         self.sub_title = f"{self.month} · {status}"
         self._report = render(analysis)
+        old_section = (
+            self._sections[self._section_index][0]
+            if self._sections and self._section_index < len(self._sections)
+            else None
+        )
+        if analysis.status == "certified":
+            self._sections = report_sections(analysis)
+        else:
+            self._sections = ()
+        titles = [title for title, _text in self._sections]
+        self._section_index = (
+            titles.index(old_section)
+            if old_section in titles
+            else 0
+        )
         self._pending = (
             pending_text(analysis)
             if analysis.status == "pending"
@@ -186,9 +205,17 @@ class BudgetTui(App):
         self._update_view()
 
     def _update_view(self) -> None:
-        text = self._pending if self._show_pending else self._report
+        section_title = ""
+        if self._show_pending:
+            text = self._pending
+            view = "待审"
+        elif self._sections:
+            section_title, text = self._sections[self._section_index]
+            view = f"报告 · {section_title}"
+        else:
+            text = self._report
+            view = "报告"
         self.query_one("#body", Static).update(text)
-        view = "待审" if self._show_pending else "报告"
         mode = "工资周期" if self._salary_cycle else "自然月"
         self.sub_title = f"{self.month} · {mode} · {self._status or '载入中'} · {view}"
 
@@ -199,6 +226,16 @@ class BudgetTui(App):
     def action_toggle_pending(self) -> None:
         self._show_pending = not self._show_pending
         self._update_view()
+
+    def action_next_section(self) -> None:
+        if self._sections and not self._show_pending:
+            self._section_index = (self._section_index + 1) % len(self._sections)
+            self._update_view()
+
+    def action_prev_section(self) -> None:
+        if self._sections and not self._show_pending:
+            self._section_index = (self._section_index - 1) % len(self._sections)
+            self._update_view()
 
     def action_toggle_cycle(self) -> None:
         self._salary_cycle = not self._salary_cycle

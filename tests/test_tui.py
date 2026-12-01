@@ -51,3 +51,59 @@ def test_salary_cycle_start_uses_date_key_in_month() -> None:
 
     assert salary_cycle_start(plan, "2025-11") == date(2025, 11, 7)
     assert salary_cycle_start(plan, "2025-09") is None
+
+
+def test_tui_report_sections_switch(tmp_path: Path) -> None:
+    import asyncio
+    import textwrap
+
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Bank CNY
+            2026-01-01 open Equity:Init CNY
+
+            2026-02-28 * "期初"
+              Assets:Bank 1000 CNY
+              Equity:Init -1000 CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        """\
+ledger:
+  path: main.bean
+  cutover: '2026-03-01'
+  opening:
+    Assets:Bank:
+      CNY:
+        生活费: '1000'
+budgets: budget.yml
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+  income_category: 自由资金
+cycle:
+  mode: month
+report:
+  currency: CNY
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text("periods:\n  '2026-03': {}\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        from budget_tool.tui import BudgetTui
+
+        app = BudgetTui(tmp_path / "config.yml", "2026-03")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert app._sections
+            assert app._sections[0][0] == "总览"
+            await pilot.press("]")
+            assert app._section_index == 1
+
+    asyncio.run(scenario())
