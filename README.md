@@ -1,191 +1,285 @@
+<div align="center">
+
 # beancount-budget
 
-从 Beancount 账本核对预算用途、消费类别和可花金额，并生成预算报告。
+**把 Beancount 账本变成一份能核对、能下钻的预算报告。**
 
-当前阶段：**里程碑 5a（补标签，用户侧）与 6（查询，实现侧）并行**，5b 报告主体已完成。2026-01 到 2026-07 已认证；2026-08 到 09 由用户侧继续补标签。v6 只保留为历史参考，不再作为认证门槛。已能处理期初、工资、消费、退款、多切片、资产互转、信用卡消费/还款、借入、预算外、日期键周期、限额五列、增值目标、发薪周期跨月拆行、`budget-order` 同日顺序、多资产/混合交易、流水账户申购/赎回、同日负债顺序、跨账户用途不一致的转移、非报告币种原币列示、证券买入/持有/卖出/盈亏、逆回购到期和份额拆分，以及报告的总览、本期收入/消费/流量汇总、外币分区、警告和来源下钻，还有只读 TUI、账本热更新、JSON 导出和 v6 月度对比。查询界面、报告完整化和 2026-07 到 09 的标签还没做。
+[![CI](https://github.com/TinySnow/beancount-budget-tool/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/TinySnow/beancount-budget-tool/actions/workflows/test.yml)
+[![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#快速开始)
 
-## 可执行文件
+[功能](#功能) · [快速开始](#快速开始) · [使用](#使用) · [配置](#配置) · [TUI](#tui) · [文档](#文档) · [开发](#开发)
 
-GitHub Actions 会在每次 push 时构建独立可执行文件：
+</div>
 
-- `budget-tool-windows-x64`：Windows 免安装，运行 `budget-tool.exe`；
-- `budget-tool-macos-arm64` / `budget-tool-macos-x64`：macOS 单文件。
+---
 
-Windows 示例：
+`beancount-budget` 读取三份输入：
 
-```powershell
-.\budget-tool.exe report --config .\config.yml --month 2026-06
-.\budget-tool.exe issues --config .\config.yml --month 2026-06
-.\budget-tool.exe tui --config .\config.yml --month 2026-06
+- 一个标准 Beancount 账本；
+- 一份 `config.yml`，说明账本从哪里开始、账户怎么分类；
+- 一份 `budget.yml`，写预算计划和周期。
+
+然后输出预算月报、发薪周期报告、待审清单，并支持终端 TUI 和流水查询。
+
+**账本只读。** 工具不写账本、不保存审批状态、不生成数据库或中间账本。
+
+## 界面预览
+
+```text
+2026-07 预算报告（自然月 2026-07-01 ~ 2026-07-31，统计截止 2026-07-31，CNY）
+
+【总览】
+  用途余额合计（CNY）：...
+  本期收入（CNY）：...
+  本期消费（CNY）：...
+  收支净额（CNY）：...
+  警告：0 项
+
+【限额目标】
+  科目      计划上限  结转  本期已花  理论剩余  实际剩余  最多可花  状态
+  生活开销  2000.00   71.29      ...       ...       ...       ...  达标
+
+【增值目标（自然月）】
+  用途    计划净划拨  实际净划拨  差额   期末余额  状态
+  储蓄    526.22      589.12      62.90  0.09      达标
+
+【本期流量】
+  日期        类型  科目      金额     来源
+  2026-07-01  消费  生活开销  10.00    .../alipay.bean:1
 ```
 
-TUI 是只读的；账本和配置仍在外部编辑，保存后自动重算。
+完整报告包含总览、限额、增值、流量汇总、逐笔流量、账户用途、外币、证券持仓、
+已实现盈亏、流水账户、转移差异、预算外、收入、消费、追踪专题、负债、警告和默认值。
+
+TUI 默认显示总览，按分区切换查看。
+
+## 功能
+
+- **双轴预算**：`fund` 管资产用途，`budget` 管收入/消费类别，`tracking` 只做专题统计。
+- **自然月与发薪周期**：两种周期共用同一套账本和计划。
+- **限额目标**：计划上限、结转、本期已花、理论剩余、实际剩余、最多可花。
+- **增值目标**：计划净划拨、实际净划拨、差额、期末余额。
+- **多账户、多切片**：一条分录可以拆成多个用途，支持默认用途和显式覆盖。
+- **负债**：信用卡消费、还款、借入/还债分开统计。
+- **证券**：按成本批次持仓、部分卖出、多来源资金、已实现盈亏。
+- **流水账户**：基金等 `kind: flow` 账户按累计申购/赎回记录。
+- **本金保全转换**：可选支持逆回购等“现金 → 资产 → 现金”的自动扣款和到期退回。
+- **待审清单**：文件:行号、问题、证据、怎么改，不显示已通过交易的数字。
+- **流水查询**：按预算科目/账户查区间流水，默认最新在前，可下钻到账本行。
+- **TUI**：只读、热更新，报告和待审之间切换。
+- **JSON 导出**：稳定字段和精度；CSV 导出待完成。
+
+## 快速开始
+
+### 环境
+
+- Python 3.12+
+- Beancount 3.2.x（安装依赖时自动装好）
+
+```bash
+git clone git@github.com:TinySnow/beancount-budget-tool.git
+cd beancount-budget-tool
+
+python3.12 -m venv .venv
+.venv/bin/pip install -e '.[dev]'
+```
+
+### 第一条报告
+
+仓库自带一个最小示例：
+
+```bash
+.venv/bin/budget-tool report \
+  --config examples/example_01/config.yml \
+  --month 2026-10
+```
+
+待审清单：
+
+```bash
+.venv/bin/budget-tool issues \
+  --config examples/example_01/config.yml \
+  --month 2026-10
+```
+
+## 使用
+
+| 命令 | 用途 |
+|---|---|
+| `budget-tool report --config ... --month YYYY-MM` | 自然月报告 |
+| `budget-tool report --config ... --cycle YYYY-MM-DD` | 发薪周期报告 |
+| `budget-tool issues --config ... --month YYYY-MM` | 待审清单 |
+| `budget-tool query flow --config ... --from ... --to ... --subject 生活费` | 查预算科目流水 |
+| `budget-tool query flow ... --account 'Assets:...'` | 查账户流水，支持 `kind: flow` |
+| `budget-tool tui --config ... --month YYYY-MM` | 打开只读 TUI |
+| `budget-tool export --config ... --month YYYY-MM` | 导出 JSON |
+| `budget-tool opening-template --config ...` | 打印期初拆分模板 |
+| `budget-tool compare ...` | 可选：与历史工具的月度 JSON 做回归对比 |
+
+### 查流水
+
+```bash
+# 查 2026-07 的「生活费」流水，默认最新在前
+budget-tool query flow \
+  --config real/config.yml \
+  --from 2026-07 --to 2026-07 \
+  --subject 生活费
+
+# 正序
+budget-tool query flow ... --order asc
+
+# 查某个 flow 账户的累计申赎
+budget-tool query flow \
+  --config real/config.yml \
+  --from 2026-07 --to 2026-07 \
+  --account 'Assets:Invest-投资:基金:支付宝:某基金'
+```
+
+查询结果包含期初、逐笔变动、变动后余额、摘要和 `文件:行号` 来源。
+区间内账本待审时，查询会标明“待审诊断”，只用于定位问题，不作为报告数字。
+
+## TUI
+
+```bash
+budget-tool tui --config real/config.yml --month 2026-07
+```
 
 按键：
 
-- `p`：报告 / 待审；
-- `f`：输入预算科目查当前周期流水，Esc 返回；
-- `←` / `→`：报告上一分区 / 下一分区（总览、限额、增值、流量、账户、证券、警告等）；
-- `[` / `]`：切换月份；
-- `↑` / `↓`：滚动当前界面（待审长清单也用它滚动）；
-- `c`：自然月 / 工资周期；
-- `r`：重算；
-- `q`：退出。
+| 按键 | 作用 |
+|---|---|
+| `←` / `→` | 切换报告分区 |
+| `[` / `]` | 切换月份 |
+| `↑` / `↓` | 滚动当前界面 |
+| `p` | 报告 / 待审 |
+| `f` | 输入预算科目查当前周期流水 |
+| `c` | 自然月 / 工资周期 |
+| `r` | 重算 |
+| `q` | 退出 |
 
-待审时也可以按 `f` 输入预算科目（如 `生活费`）查流水；查询结果显示期初、逐笔变动和期末，Esc 回到原来的待审/报告界面。工资周期模式要求 `budget.yml` 里有该月的 `YYYY-MM-DD` 周期键，并且有下一个周期键来确定截止日；否则会明确提示缺哪个键。
+TUI 每秒检查配置、预算和 `.bean` 文件的 mtime；保存后自动重算。
 
-## 三份输入
+## 配置
 
-- 账本：只读，include 和 glob 交给官方 Beancount 解析器。
-- `config.yml`：账本口径 + 运行参数。`ledger` 下放账本路径、起算日、账户声明、期初拆分；另有默认用途、周期模式、报告币种。
-- `budget.yml`：内容化配置。用途/类别的计划金额、周期时间线、消费上限。
+最小配置：
 
-程序不保存审批状态、数据库、中间账本，也不生成需要用户维护的中间文件。除用户显式要求的导出外，不写文件。
+```yaml
+ledger:
+  path: main.bean
+  cutover: '2026-01-01'
 
-## 当前实现（里程碑 5a）
+budgets: budget.yml
 
-支持：
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+  income_category: 自由资金
 
-- 期初拆分和期初对账；
-- 工资入账、消费、退款；
-- 资产之间同账户虚拟调拨、跨账户转移、跨账户用途变更；
-- 紧凑多切片标签，例如 `投资1009，生活费5299.32`；
-- 默认收入用途、默认支出用途、默认消费类别、默认收入类别；
-- 追踪专题的净额统计；
-- 信用卡消费/还款、借入/还债分列；
-- `fund: "-"` / `budget: "-"` 预算外边界和预算外余额；
-- `budget.yml` 日期键切周期、上限继承、限额五列和最多可花；
-- 自然月增值目标：计划净划拨、实际净划拨、差额、期末余额；
-- 发薪周期报告：`--cycle YYYY-MM-DD`，跨月时 allocation 按自然月拆行；
-- `budget-order` 同日顺序、同日资金链依赖排序、零金额交易；
-- 多资产收入/消费、资产+收入+负债等混合交易；
-- `kind: balance` / `kind: flow` 账户；流水账户只记累计申赎，可为负，不进入可花现金；
-- 流水账户统一接口 `flow.handle_flow_transaction`，K-1 限制条件在模块内部；
-- 同日负债增加先于负债减少，修复信用卡还款顺序问题；
-- 跨账户转移允许两侧用途不同，记录到“用途不一致的资产转移”；
-- 支付宝基金全部按 `kind: flow` 处理；
-- 非报告币种按原币记录和列示，CNY 目标只算 CNY；
-- 同币种外币消费/负债/转账、同用途 CNY ↔ 外币购汇；
-- 逐月对账推进到 2026-06；2023-08 到 2026-06 共 35 个月与 v6 对比全部 ok；
-- 证券买入/持有：`kind: securities`、成本、数量、手续费、按成本持仓表；
-- 证券卖出：多批次成本、已实现盈亏、卖出所得按 fund 切片；
-- 逆回购到期、份额拆分；银证转账复用普通资产转移；
-- `budget-tool tui`：月报、待审清单、账本/配置热更新；
-- `budget-tool issues`：直接输出待审文件和行号，巡检模式会继续扫完全部交易；
-- `budget-tool export`：导出稳定 JSON；
-- `budget-tool query flow`：按预算科目/账户查询区间流水，带期初、逐笔变动、变动后余额和账本来源；默认最新在前，`--order asc` 可正序；`--from/--to` 支持月份或精确日期；待审时也能查询，但会标明“待审诊断”；`kind: flow` 账户用 `--account` 可查累计申赎流水；
-- `budget-tool compare`：可选，把新工具和 v6 的月度 JSON 做规范化对比；v6 已不再作为认证门槛；
-- 报告增加“本期流量”（带账本 `文件:行号` 来源）、“本期收入”、“本期消费”占比/合计、“警告”（负余额、限额超支、现金缺口、用途不一致转移）和“外币分区（原币）”；
-- 多用途资产腿必须显式 fund，否则报 `FUND_SOURCE_AMBIGUOUS`；
-- 特殊账户族里的新账户必须先声明，否则报 `ACCOUNT_DECLARATION_MISSING`；
-- 待审余额只列非零科目；
-- 完成结构重构：`legs.py`、`handlers.py`、`securities.py`、`state.py`、`allocation.py`、`diagnostics.py` 分工。
+cycle:
+  mode: month
 
-还没做：2023-07 初始化、查询界面、报告完整化。
+report:
+  currency: CNY
+```
+
+账本分录只需要在对应分录下加标签：
+
+```beancount
+2026-07-10 * "工资"
+  Assets:Bank:Daily 5000 CNY
+    fund: "投资1000，生活费4000"
+  Income:Salary -5000 CNY
+
+2026-07-11 * "午饭"
+  Expenses:Food 30 CNY
+    budget: "生活开销"
+  Assets:Bank:Daily -30 CNY
+    fund: "生活费"
+```
+
+完整字段、账户类型、期初拆分、流水账户和本金保全转换见
+[配置参考](docs/配置.md)。
+
+## 项目结构
+
+```text
+src/budget_tool/
+├── engine.py           # 周期、快照、交易分发、结果组装
+├── state.py            # 一次计算的可变状态
+├── handlers.py         # 收入、消费、负债、转移、换汇
+├── securities.py       # 证券与本金保全转换
+├── legs.py             # 分录解析、用途切片、资产腿归属
+├── flow.py             # kind: flow 账户
+├── allocation.py       # 限额、最多可花、增值目标
+├── diagnostics.py      # 待审明细、期初/账户检查
+├── report.py           # 文本报告和分区
+├── audit.py            # 待审文本
+├── query.py            # 流水查询
+├── export.py           # JSON 导出
+├── compare.py          # 历史 JSON 对比
+├── tui.py              # 只读终端界面
+├── ledger.py           # 官方 Beancount 解析适配
+├── config.py           # config.yml
+├── plan.py             # budget.yml
+├── tags.py             # 标签语法
+├── periods.py          # 周期与计划目标
+├── model.py            # 只读数据模型
+└── errors.py           # 输入/规则错误
+```
+
+依赖方向：入口层 → 应用层 → 交易/计算层 → 输入/模型层。报告、查询、导出和 TUI
+共用同一套计算结果，不各写一套公式。
+
+## 开发
 
 ```bash
-python3.14 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
-.venv/bin/budget-tool report --config examples/example_01/config.yml --month 2026-10
-.venv/bin/budget-tool report --config real/config.yml --cycle 2023-08-14
-.venv/bin/budget-tool issues --config real/config.yml --month 2026-06
-.venv/bin/budget-tool tui --config real/config.yml --month 2026-06
-.venv/bin/budget-tool export --config real/config.yml --month 2026-06
-.venv/bin/budget-tool query flow --config real/config.yml \
-  --from 2026-06-01 --to 2026-06-30 --subject 生活费 --order desc
-.venv/bin/budget-tool compare --config real/config.yml --v6-dir /tmp/v6-json \
-  --from 2023-08 --to 2026-06
 .venv/bin/pytest -q
 ```
 
-## 本金保全型资产转换（可选）
+测试覆盖标签、期初、工资、消费、退款、负债、流水账户、证券、外币、查询和 TUI 分区。
 
-逆回购、短期现金管理产品这类“现金 → 资产 → 现金”的交易，可以开启本金保全模式：买入时自动从多个用途扣款，到期按原用途退回本金，利息单独进指定用途。
+也可以构建独立可执行文件：
 
-```yaml
-ledger:
-  accounts:
-    Assets:Invest-投资:证券:银河证券:人民币资产:
-      kind: balance
-      payable: false
-      fund: 投资
-      auto_draw: [投资, 额外储蓄, 留存资金贷款]
-  conversions:
-    - symbols: [SEC_131810, SEC_204001]
-      match: [agreementNumber]
-      fee_fund: 投资
-      interest_fund: 投资
-      start: '2026-08-01'
+```bash
+.venv/bin/pyinstaller packaging/budget-tool.spec
 ```
 
-规则：
+GitHub Actions 会为每次 push 生成：
 
-- 只对 `symbols` 里的证券生效；
-- 现金腿不写 fund 时按 `auto_draw` 顺序扣本金；
-- `fee_fund` 优先扣手续费；
-- 买入和到期用 `match` 中的第一个可用 metadata 匹配合同；
-- 到期本金原样退回，利息进 `interest_fund`；
-- 匹配不到合同、扣款不足、利息不符都会待审；
-- `start` 之后的交易才启用；开启时不要有跨越 `start` 的未到期合同。
+- `budget-tool-windows-x64`
+- `budget-tool-macos-arm64`
+- `budget-tool-macos-x64`
 
-```yaml
-# 默认不开启；不配置 conversions 时，证券现金腿仍必须显式写 fund。
-```
-
-流水账户示例：
-
-```yaml
-ledger:
-  accounts:
-    Assets:Invest-投资:基金:支付宝:某基金:
-      kind: flow
-      fund: 投资
-```
-
-K-1 只支持同用途、等额、两腿的申购/赎回；跨用途和收益/费用等以后在 `flow` 模块内部放开。
-
-## 设计原则
-
-1. 用官方 `beancount` 3.2.x 做解析和 booking，不自研解析器。
-2. 两条轴独立：`fund` 只出现在 Assets/Equity，`budget` 只出现在 Income/Expenses/Liabilities。
-3. 规则只写一次：报告、查询、导出、终端界面都折叠同一份 `Flow`。
-4. 无法唯一确定就整体待审，不猜默认值。
-5. 小步迭代：每个里程碑只做声明的功能，先写用例，再写实现。
-
-## 目录
-
-```text
-beancount-budget/
-├── pyproject.toml
-├── README.md
-├── docs/
-│   ├── 决策记录.md
-│   ├── 架构概要.md
-│   ├── 路线图.md
-│   └── 真实账本试跑.md
-├── src/budget_tool/
-│   ├── 输入层：ledger.py config.py plan.py tags.py yaml_strict.py
-│   ├── 规则层：legs.py flow.py periods.py
-│   ├── 交易层：handlers.py securities.py
-│   ├── 计算辅助：state.py allocation.py diagnostics.py
-│   ├── 编排层：engine.py
-│   ├── 查询层：query.py
-│   ├── 呈现层：report.py audit.py export.py compare.py
-│   └── 入口层：cli.py tui.py
-└── tests/
-```
+Windows 版本解压后运行整个文件夹，不要只拿走 `budget-tool.exe`。
 
 ## 文档
 
-- [决策记录](docs/决策记录.md)
+- [配置参考](docs/配置.md)
 - [架构概要](docs/架构概要.md)
 - [路线图](docs/路线图.md)
-- [真实账本试跑](docs/真实账本试跑.md)
+- [验证记录](docs/验证记录.md)
+- [设计决策](docs/决策记录.md)
+- [贡献指南](CONTRIBUTING.md)
+- [最小示例](examples/README.md)
 
-## 当前不做
+## 当前状态
 
-- v6 配置迁移（项目目前只有我自己使用，迁移成本不值得）。
-- 市值估值、外币折算、逐笔负债清算。
-- 独立审批状态、数据库、中间账本。
-- 终端内编辑配置（配置只读，修改仍靠编辑器改 YAML）。
-- 现金流量表（以后再说，不纳入当前里程碑）。
+- 新工具已独立完成 2023-08 到 2026-07 的月度认证；
+- 2026-08 到 2026-09 的标签仍在补；
+- 历史对比工具只作为回归参考，不再是认证门槛；
+- 后续重点：查询/导出补全、TUI 分区列表、性能基准。
+
+## 不做的事
+
+- 不做市值估值和汇率折算；
+- 不做逐笔负债清算；
+- 不保存审批状态、数据库或中间账本；
+- 不做账本编辑，账本和配置仍在外部维护；
+- 不把预算结果当作投资建议。
+
+## License
+
+MIT © 2026 南国微雪
