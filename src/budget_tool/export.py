@@ -498,6 +498,36 @@ def report_document(analysis: Analysis) -> dict:
                 ),
             )
         ],
+        "securities_lots": [
+            {
+                "date": event.date.isoformat(),
+                "kind": event.kind,
+                "account": event.account,
+                "symbol": event.symbol,
+                "fund": event.fund,
+                "currency": event.currency,
+                "quantity": _amount(event.quantity),
+                "cost_unit": _amount(event.cost_unit),
+                "cost_total": _amount(event.cost_total),
+                "lot_date": event.lot_date.isoformat(),
+                "price_unit": _amount(event.price_unit),
+                "proceeds": _amount(event.proceeds),
+                "fee": _amount(event.fee),
+                "realized": _amount(event.realized),
+                "source": str(event.source) if event.source is not None else None,
+                "description": event.description,
+            }
+            for event in sorted(
+                analysis.securities_lots,
+                key=lambda item: (
+                    item.date,
+                    item.account,
+                    item.symbol,
+                    item.lot_date,
+                    item.cost_unit,
+                ),
+            )
+        ],
         "securities_realized": [
             {
                 "account": row.account,
@@ -812,6 +842,31 @@ def _report_rows(document: dict) -> list[list[str]]:
                 cost=row["cost"],
                 cost_unit=row["cost_unit"],
                 detail=_detail([("fund", row["fund"])]),
+            )
+        )
+
+    for row in document["securities_lots"]:
+        rows.append(
+            _csv_row(
+                section="securities_lots",
+                kind=row["kind"],
+                name=row["symbol"],
+                account=row["account"],
+                currency=row["currency"],
+                quantity=row["quantity"],
+                cost=row["cost_total"],
+                cost_unit=row["cost_unit"],
+                amount=row["proceeds"],
+                detail=_detail(
+                    [
+                        ("fund", row["fund"]),
+                        ("lot_date", row["lot_date"]),
+                        ("date", row["date"]),
+                        ("fee", row["fee"]),
+                        ("realized", row["realized"]),
+                        ("source", row["source"]),
+                    ]
+                ),
             )
         )
 

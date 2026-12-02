@@ -174,6 +174,7 @@ REPORT_KEYS = [
     "events",
     "transfer_mismatches",
     "securities",
+    "securities_lots",
     "securities_realized",
     "flow_books",
     "defaults",

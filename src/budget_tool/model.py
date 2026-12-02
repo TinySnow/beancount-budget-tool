@@ -357,3 +357,4 @@ class Analysis:
     issues: tuple[Issue, ...]
     mode: str = "month"
     warnings: tuple[BalanceWarning, ...] = ()
+    securities_lots: tuple[SecurityLotEvent, ...] = ()

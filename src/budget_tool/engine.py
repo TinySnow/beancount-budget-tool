@@ -709,4 +709,5 @@ def compute(
         issues=(),
         mode=mode,
         warnings=tuple(w for w in warnings if start <= w.date <= as_of),
+        securities_lots=tuple(state.security_events),
     )
