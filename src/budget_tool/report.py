@@ -308,15 +308,64 @@ def _render_report(analysis: Analysis) -> str:
         lines.append("  （无）")
 
     lines.extend(["", "【用途汇总】"])
-    purpose_totals: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    # 每个用途拆成「可支付现金 / 不可支付资产（证券按成本）/ 其他」三类，
+    # 让用户一眼看出这份用途里有多少钱现在就能花、多少锁在持仓或流水里。
+    purpose_totals: dict[tuple[str, str], list[Decimal]] = {}
     for row in analysis.balances:
-        purpose_totals[(row.currency, row.subject)] += row.amount
+        key = (row.currency, row.subject)
+        values = purpose_totals.setdefault(
+            key, [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")]
+        )
+        rule = config.accounts.get(row.account)
+        kind = rule.kind if rule is not None else "balance"
+        payable = rule.payable if rule is not None else True
+        values[0] += row.amount
+        if kind == "securities":
+            values[2] += row.amount
+        elif kind == "flow":
+            values[3] += row.amount
+        elif payable:
+            values[1] += row.amount
+        else:
+            values[3] += row.amount
+    # 证券持仓按成本计入「不可支付资产」，流水账户计入「其他」；它们不在
+    # 余额字典里，但同样属于某个用途，必须一起汇总才符合「用途余额」口径。
+    for row in analysis.securities:
+        key = (row.currency, row.fund)
+        values = purpose_totals.setdefault(
+            key, [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")]
+        )
+        values[0] += row.cost
+        values[2] += row.cost
+    for row in analysis.flow_books:
+        key = (row.currency, row.subject)
+        values = purpose_totals.setdefault(
+            key, [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")]
+        )
+        values[0] += row.amount
+        values[3] += row.amount
     purpose_rows = [
-        (currency, subject, _money(amount))
-        for (currency, subject), amount in sorted(purpose_totals.items())
+        (
+            item_currency,
+            subject,
+            _money(values[0]),
+            _money(values[1]),
+            _money(values[2]),
+            _money(values[3]),
+        )
+        for (item_currency, subject), values in sorted(purpose_totals.items())
     ]
     lines.extend(
-        _table(("币种", "用途", "余额"), purpose_rows) if purpose_rows else ["  （无）"]
+        _table(
+            ("币种", "用途", "合计", "可支付现金", "不可支付资产", "其他"),
+            purpose_rows,
+        )
+        if purpose_rows
+        else ["  （无）"]
+    )
+    lines.append(
+        "  注：证券按成本计入不可支付资产，不做市值估值；"
+        "流水账户和其他不可支付账户计入“其他”（流水账面允许为负）。"
     )
 
     lines.extend(["", "【账户用途分布】"])

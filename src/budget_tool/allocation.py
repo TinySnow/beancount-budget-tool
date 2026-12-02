@@ -222,6 +222,9 @@ def _allocation_rows(
             and subject not in declared
         ):
             status = "科目未出现"
+        # 「差额为负」和「余额为负」是两件事：后者说明这份存款已经花掉。
+        if balance < 0:
+            status += "；存款已花光"
         rows.append(
             AllocationRow(
                 subject=subject,
