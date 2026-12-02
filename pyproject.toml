@@ -31,6 +31,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 budget-tool = "budget_tool.cli:main"
+beancount-budget-tool = "budget_tool.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/TinySnow/beancount-budget-tool"
