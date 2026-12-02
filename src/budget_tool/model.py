@@ -69,6 +69,8 @@ class Config:
     opening: dict[tuple[str, str, str], Decimal]
     conversions: tuple[ConversionRule, ...] = ()
     debug: bool = False
+    cache_enabled: bool = False
+    cache_dir: Path | None = None
 
 
 @dataclass(frozen=True)

@@ -235,6 +235,9 @@ report:
     fund: "生活费"
 ```
 
+`config.yml` 与 `budget.yml` 使用严格 YAML：重复键、未知字段、未加引号的日期
+都会报错并定位到「文件:行号」；`budget.yml` 还支持 `include` 按年拆分。
+
 完整字段、账户类型、期初拆分、流水账户和本金保全转换见
 [配置参考](docs/配置.md)。
 
@@ -264,7 +267,8 @@ src/budget_tool/
 ├── tui.py              # 只读终端界面：配置/待审/报告
 ├── ledger.py           # 官方 Beancount 解析适配
 ├── config.py           # config.yml
-├── plan.py             # budget.yml
+├── plan.py             # budget.yml（支持 include）
+├── yaml_strict.py      # 严格 YAML：重复键/行号/标量原文
 ├── tags.py             # 标签语法
 ├── periods.py          # 周期与计划目标
 ├── model.py            # 只读数据模型
@@ -280,7 +284,7 @@ src/budget_tool/
 .venv/bin/pytest -q
 ```
 
-测试覆盖标签、期初、工资、消费、退款、负债、流水账户、证券、外币、查询、导出和 TUI；共 139 个用例。
+测试覆盖标签、期初、工资、消费、退款、负债、流水账户、证券、外币、查询、导出和 TUI；共 148 个用例。
 
 也可以构建独立可执行文件：
 
