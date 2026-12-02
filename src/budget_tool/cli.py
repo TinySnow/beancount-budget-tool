@@ -153,6 +153,11 @@ def _run_report_export(args: argparse.Namespace) -> int:
     """report / export 共用的导出逻辑。"""
 
     analysis = compute(args.config, args.month, args.cycle)
+    if analysis.status == "pending":
+        # 报告一旦待审就不输出数字；此时补一次全量巡检，尽量列出所有待审项。
+        analysis = compute(
+            args.config, args.month, args.cycle, collect_all=True
+        )
     if args.pending:
         # `--pending` 在任何格式下都只导出待审清单，不混入报告数字。
         text = export_text(analysis, "issues", args.format)
@@ -186,35 +191,46 @@ def _run_issues(args: argparse.Namespace) -> int:
     if month is None and args.cycle is None:
         month = current_month()
     analysis = compute(args.config, month, args.cycle, collect_all=True)
-    selected = analysis
+
+    # `--group` 同时接受根因键（purpose/slice/...）和中文标签。
+    group_key: str | None = None
     if args.group:
         wanted = args.group.strip()
-        issues = tuple(
-            issue
-            for issue in analysis.issues
-            if issue_group(issue)[0] == wanted or issue_group(issue)[1] == wanted
-        )
-        if not issues and analysis.status == "pending":
+        for issue in analysis.issues:
+            key, label = issue_group(issue)
+            if wanted in {key, label}:
+                group_key = key
+                break
+        if group_key is None and analysis.status == "pending":
             raise InputError(f"没有这个根因组：{wanted}")
-        selected = replace(analysis, issues=issues)
 
     if args.format == "text":
-        text = (
-            pending_text(selected, group=args.group)
-            if selected.status == "pending"
-            else certified_text(selected)
-        )
+        if analysis.status != "pending":
+            text = certified_text(analysis)
+        else:
+            # 文本清单保留「共 N 条」的总数，并只展示筛选后的条目。
+            text = pending_text(analysis, group=group_key)
         if args.output is not None:
             from .export import write_export
 
             write_export(text, args.output)
         else:
             print(text, end="")
+        return EXIT_OK if analysis.status == "certified" else EXIT_PENDING
+
+    # 机器格式只导出筛选后的条目；JSON/CSV 的 total 因此是筛选后条数。
+    selected = analysis
+    if group_key is not None:
+        issues = tuple(
+            issue
+            for issue in analysis.issues
+            if issue_group(issue)[0] == group_key
+        )
+        selected = replace(analysis, issues=issues)
+    if args.output is not None:
+        export_text(selected, "issues", args.format, path=args.output)
     else:
-        if args.output is not None:
-            export_text(selected, "issues", args.format, path=args.output)
-        else:
-            print(export_text(selected, "issues", args.format), end="")
+        print(export_text(selected, "issues", args.format), end="")
     return EXIT_OK if selected.status == "certified" else EXIT_PENDING
 
 
