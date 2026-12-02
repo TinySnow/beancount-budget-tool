@@ -273,7 +273,16 @@ class BudgetTui(App):
     CSS = """
     Screen { layout: vertical; }
     #main-pane { height: 1fr; border: solid $accent; }
-    #body { padding: 1 2; width: 100%; }
+    #body { padding: 1 2; width: 100%; color: $text; }
+    /* 不同状态/分区用不同颜色；红色只保留给警告（超支、负余额）。 */
+    #body.view-report { color: $text; }
+    #body.view-limits { color: $success; }
+    #body.view-allocations { color: $accent; }
+    #body.view-securities { color: $primary; }
+    #body.view-warning { color: $error; text-style: bold; }
+    #body.view-pending { color: $warning; }
+    #body.view-config { color: $accent; }
+    #body.view-muted { color: $text-muted; }
     #action-input { display: none; }
     """
     BINDINGS = [
@@ -468,12 +477,14 @@ class BudgetTui(App):
     def _update_view(self) -> None:
         """根据当前状态渲染正文。"""
 
+        body_class = "view-report"
         if self._show_query:
             text = self._query_text
             view = f"流水 · {self._query_subject}"
         elif self._show_config:
             text = self._config_text
             view = "配置"
+            body_class = "view-config"
         elif self._show_pending and self._analysis is not None:
             text = pending_page_text(
                 self._analysis,
@@ -482,16 +493,20 @@ class BudgetTui(App):
                 detail=self._pending_detail,
             )
             view = "待审"
+            body_class = "view-pending"
         elif self._sections:
             section_title, text = self._sections[self._section_index]
             view = f"报告 · {section_title}"
+            body_class = _section_class(section_title)
         else:
             text = self._report
             view = "报告"
         if self._message:
             text = f"{self._message}\n\n{text}"
             self._message = ""
-        self.query_one("#body", Static).update(text)
+        body = self.query_one("#body", Static)
+        body.set_classes(body_class)
+        body.update(text)
         mode = "工资周期" if self._salary_cycle else "自然月"
         if self._salary_cycle:
             period_text = self._salary_period_text()
@@ -762,6 +777,22 @@ class BudgetTui(App):
         self._show_query = False
         self._show_pending = self._query_return_pending
         self._update_view()
+
+
+def _section_class(title: str) -> str:
+    """把报告分区标题映射成颜色类；红色只给警告。"""
+
+    if "警告" in title:
+        return "view-warning"
+    if "限额" in title:
+        return "view-limits"
+    if "增值" in title:
+        return "view-allocations"
+    if "证券" in title:
+        return "view-securities"
+    if "默认值" in title:
+        return "view-muted"
+    return "view-report"
 
 
 def _snapshot(config_path: Path) -> dict[str, int]:

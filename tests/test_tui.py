@@ -270,6 +270,14 @@ def test_tui_three_states_and_export(tmp_path: Path) -> None:
             assert "配置状态" in app._config_text
             await pilot.press("s")
             assert not app._show_config
+            # 分区颜色：警告分区必须是红色类，配置/待审各自有类。
+            titles = [title for title, _text in app._sections]
+            app._section_index = titles.index("警告")
+            app._update_view()
+            assert "view-warning" in app.query_one("#body").classes
+            await pilot.press("s")
+            assert "view-config" in app.query_one("#body").classes
+            await pilot.press("s")
             # 日期跳转：g 输入 YYYY-MM。
             await pilot.press("g")
             app.query_one("#action-input").value = "2026-04"
