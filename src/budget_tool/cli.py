@@ -1,36 +1,73 @@
-"""命令行入口。里程碑 1 只有 `report` 一个子命令。"""
+"""命令行入口：报告、待审、导出、查询和只读 TUI。
+
+退出码约定（所有子命令一致）：
+
+- `0`：成功，且报告已认证 / 查询没有待审；
+- `1`：计算或查询结果为待审（不输出任何报告数字）；
+- `2`：输入错误，例如配置、账本路径、参数格式不对；
+- `3`：导出写文件失败，例如目标已存在或目录不存在。
+
+所有子命令都只是 `engine.compute` 的薄封装；报告、待审、导出、查询共用
+同一份 `Analysis`，不各写一套公式。
+"""
+
+from __future__ import annotations
 
 import argparse
-import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from .audit import certified_text, pending_text
+from .audit import certified_text, issue_group, pending_text
 from .engine import compute
 from .errors import InputError
-from .export import analysis_to_dict
+from .export import ExportError, export_text
 from .opening import render_opening_template
-from .report import render
+from .tui import current_month
+
+EXIT_OK = 0
+EXIT_PENDING = 1
+EXIT_INPUT = 2
+EXIT_EXPORT = 3
+
+
+def _period_arguments(parser: argparse.ArgumentParser, *, required: bool) -> None:
+    """给子命令加统一的报告区间参数。"""
+
+    group = parser.add_mutually_exclusive_group(required=required)
+    group.add_argument("--month", help="月报月份，格式 YYYY-MM")
+    group.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
+
+
+def _format_arguments(parser: argparse.ArgumentParser, *, default: str) -> None:
+    parser.add_argument("--format", choices=("text", "json", "csv"), default=default)
+    parser.add_argument("--output", type=Path, help="导出文件路径；不写则打印到标准输出")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="budget-tool", description="Beancount 预算核对工具")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    report = subparsers.add_parser("report", help="输出月报或发薪周期报告")
+    report = subparsers.add_parser("report", help="输出月报、发薪周期报告或待审清单")
     report.add_argument("--config", required=True, type=Path, help="config.yml 路径")
-    period = report.add_mutually_exclusive_group(required=True)
-    period.add_argument("--month", help="月报月份，格式 YYYY-MM")
-    period.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
+    _period_arguments(report, required=True)
+    _format_arguments(report, default="text")
+    report.add_argument(
+        "--pending",
+        action="store_true",
+        help="只输出待审清单（含修复建议），不输出报告数字",
+    )
 
     template = subparsers.add_parser("opening-template", help="打印期初拆分模板，不写文件")
     template.add_argument("--config", required=True, type=Path, help="config.yml 路径")
 
     issues = subparsers.add_parser("issues", help="输出某月或某发薪周期的待审清单")
     issues.add_argument("--config", required=True, type=Path, help="config.yml 路径")
-    issues_period = issues.add_mutually_exclusive_group()
-    issues_period.add_argument("--month", help="月份，格式 YYYY-MM；默认当前月")
-    issues_period.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
+    _period_arguments(issues, required=False)
+    _format_arguments(issues, default="text")
+    issues.add_argument(
+        "--group", help="只输出某个根因组（键或中文标签），用于批量修"
+    )
 
     compare = subparsers.add_parser("compare", help="把新工具和 v6 的月度 JSON 做对比")
     compare.add_argument("--config", required=True, type=Path, help="config.yml 路径")
@@ -38,14 +75,19 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--from", dest="from_month", required=True, help="起始月份 YYYY-MM")
     compare.add_argument("--to", dest="to_month", required=True, help="结束月份 YYYY-MM")
 
-    export = subparsers.add_parser("export", help="导出月报或发薪周期报告的 JSON")
+    export = subparsers.add_parser("export", help="导出报告或待审清单（text/json/csv）")
     export.add_argument("--config", required=True, type=Path, help="config.yml 路径")
-    export_period = export.add_mutually_exclusive_group(required=True)
-    export_period.add_argument("--month", help="月报月份，格式 YYYY-MM")
-    export_period.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
+    _period_arguments(export, required=True)
+    _format_arguments(export, default="json")
+    export.add_argument(
+        "--pending",
+        action="store_true",
+        help="只导出待审清单（含修复建议）",
+    )
 
-    query = subparsers.add_parser("query", help="查询流水、余额等")
+    query = subparsers.add_parser("query", help="查询流水、快照、余额、错配和证券批次")
     query_sub = query.add_subparsers(dest="query_command", required=True)
+
     flow = query_sub.add_parser("flow", help="按预算科目/账户查询区间流水")
     flow.add_argument("--config", required=True, type=Path, help="config.yml 路径")
     flow.add_argument("--from", dest="from_month", required=True, help="起始 YYYY-MM 或 YYYY-MM-DD")
@@ -59,10 +101,121 @@ def build_parser() -> argparse.ArgumentParser:
         help="流水排序，默认 desc（最新在前）",
     )
 
+    snapshot = query_sub.add_parser("snapshot", help="查询任意日期的预算科目分布")
+    snapshot.add_argument("--config", required=True, type=Path, help="config.yml 路径")
+    snapshot.add_argument("--date", required=True, help="统计截止日，格式 YYYY-MM-DD")
+    snapshot.add_argument("--account", help="只看某个会计科目")
+    snapshot.add_argument("--currency", help="只看某个币种")
+    snapshot.add_argument("--format", choices=("text", "json"), default="text")
+
+    balance = query_sub.add_parser("balance", help="查询某个预算科目的跨期累计余额")
+    balance.add_argument("--config", required=True, type=Path, help="config.yml 路径")
+    balance.add_argument("--subject", required=True, help="预算科目（用途），例如 储蓄")
+    balance.add_argument("--from", dest="from_month", help="起始 YYYY-MM 或 YYYY-MM-DD；默认起算日")
+    balance.add_argument("--to", dest="to_month", help="结束 YYYY-MM 或 YYYY-MM-DD；默认今天")
+    balance.add_argument("--format", choices=("text", "json"), default="text")
+
+    mismatches = query_sub.add_parser(
+        "mismatches", help="查询跨账户资产转移两侧预算科目不一致的记录"
+    )
+    mismatches.add_argument("--config", required=True, type=Path, help="config.yml 路径")
+    mismatches.add_argument("--from", dest="from_month", help="起始 YYYY-MM 或 YYYY-MM-DD")
+    mismatches.add_argument("--to", dest="to_month", help="结束 YYYY-MM 或 YYYY-MM-DD")
+    mismatches.add_argument("--account", help="只看涉及某个会计科目的转移")
+    mismatches.add_argument("--format", choices=("text", "json"), default="text")
+
+    securities = query_sub.add_parser(
+        "securities", help="按代码、账户、成本批次查询买卖与已实现盈亏"
+    )
+    securities.add_argument("--config", required=True, type=Path, help="config.yml 路径")
+    securities.add_argument("--from", dest="from_month", help="起始 YYYY-MM 或 YYYY-MM-DD")
+    securities.add_argument("--to", dest="to_month", help="结束 YYYY-MM 或 YYYY-MM-DD；默认今天")
+    securities.add_argument("--symbol", help="证券代码，例如 SEC_159915")
+    securities.add_argument("--account", help="只看某个证券账户")
+    securities.add_argument("--format", choices=("text", "json"), default="text")
+
     tui = subparsers.add_parser("tui", help="打开只读终端界面；账本变化会自动重算")
     tui.add_argument("--config", required=True, type=Path, help="config.yml 路径")
     tui.add_argument("--month", help="初始月份，格式 YYYY-MM；默认当前月")
     return parser
+
+
+def _print_exported(text: str, path: Path | None) -> None:
+    """有输出路径时只提示路径，否则把内容写到标准输出。"""
+
+    if path is None:
+        print(text, end="" if text.endswith("\n") else "\n")
+    else:
+        print(f"已导出：{path}")
+
+
+def _run_report_export(args: argparse.Namespace) -> int:
+    """report / export 共用的导出逻辑。"""
+
+    analysis = compute(args.config, args.month, args.cycle)
+    if args.pending:
+        # `--pending` 在任何格式下都只导出待审清单，不混入报告数字。
+        text = export_text(analysis, "issues", args.format)
+        if args.output is not None:
+            export_text(analysis, "issues", args.format, path=args.output)
+        else:
+            _print_exported(text, None)
+        return EXIT_OK if analysis.status == "certified" else EXIT_PENDING
+
+    if args.format == "text":
+        text = export_text(analysis, "report", "text")
+        if args.output is not None:
+            from .export import write_export
+
+            write_export(text, args.output)
+        else:
+            print(text, end="")
+    else:
+        text = export_text(analysis, "report", args.format)
+        if args.output is not None:
+            export_text(analysis, "report", args.format, path=args.output)
+        else:
+            _print_exported(text, None)
+    return EXIT_OK if analysis.status == "certified" else EXIT_PENDING
+
+
+def _run_issues(args: argparse.Namespace) -> int:
+    """`issues` 子命令：支持按根因筛选和三种导出格式。"""
+
+    month = args.month
+    if month is None and args.cycle is None:
+        month = current_month()
+    analysis = compute(args.config, month, args.cycle, collect_all=True)
+    selected = analysis
+    if args.group:
+        wanted = args.group.strip()
+        issues = tuple(
+            issue
+            for issue in analysis.issues
+            if issue_group(issue)[0] == wanted or issue_group(issue)[1] == wanted
+        )
+        if not issues and analysis.status == "pending":
+            raise InputError(f"没有这个根因组：{wanted}")
+        selected = replace(analysis, issues=issues)
+
+    if args.format == "text":
+        text = (
+            pending_text(selected, group=args.group)
+            if selected.status == "pending"
+            else certified_text(selected)
+        )
+        if args.output is not None:
+            from .export import write_export
+
+            write_export(text, args.output)
+        else:
+            print(text, end="")
+    else:
+        if args.output is not None:
+            export_text(selected, "issues", args.format, path=args.output)
+        else:
+            print(export_text(selected, "issues", args.format), end="")
+    return EXIT_OK if selected.status == "certified" else EXIT_PENDING
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -76,77 +229,116 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "opening-template":
             print(render_opening_template(args.config), end="")
-            return 0
+            return EXIT_OK
         if args.command == "compare":
-            from .compare import compare_month
-            from .tui import month_shift
-
-            month = args.from_month
-            results = []
-            while month <= args.to_month:
-                path = args.v6_dir / f"{month}.json"
-                if not path.exists():
-                    results.append({"month": month, "status": "missing-v6", "diffs": []})
-                else:
-                    results.append(compare_month(args.config, month, path))
-                month = month_shift(month, 1)
-            failed = False
-            for result in results:
-                status = result["status"]
-                if status != "ok":
-                    failed = True
-                print(f"{result['month']}  {status}")
-                for diff in result["diffs"][:20]:
-                    print(
-                        f"  {diff['section']}: {diff['key']}  "
-                        f"new={diff['new']} v6={diff['v6']}"
-                    )
-                if len(result["diffs"]) > 20:
-                    print(f"  ... 还有 {len(result['diffs']) - 20} 条差异")
-            return 0 if not failed else 1
-        if args.command == "export":
-            analysis = compute(args.config, args.month, args.cycle)
-            print(json.dumps(analysis_to_dict(analysis), ensure_ascii=False, indent=2))
-            return 0 if analysis.status == "certified" else 1
+            return _run_compare(args)
+        if args.command in {"report", "export"}:
+            return _run_report_export(args)
+        if args.command == "issues":
+            return _run_issues(args)
         if args.command == "query":
-            from .query import run_flow_query
-
-            return run_flow_query(
-                args.config,
-                args.from_month,
-                args.to_month,
-                subject=args.subject,
-                account=args.account,
-                currency=args.currency,
-                output_format=args.format,
-                order=args.order,
-            )
+            return _run_query(args)
         if args.command == "tui":
-            from .tui import current_month, run_tui
+            from .tui import run_tui
 
             run_tui(args.config, args.month or current_month())
-            return 0
-        if args.command == "issues":
-            if args.month is None and args.cycle is None:
-                from .tui import current_month
-
-                args.month = current_month()
-            analysis = compute(
-                args.config, args.month, args.cycle, collect_all=True
-            )
-            print(
-                pending_text(analysis)
-                if analysis.status == "pending"
-                else certified_text(analysis),
-                end="",
-            )
-            return 0 if analysis.status == "certified" else 1
-        analysis = compute(args.config, args.month, args.cycle)
+            return EXIT_OK
+        raise InputError(f"未知命令：{args.command}")
+    except ExportError as error:
+        print(f"导出错误：{error}", file=sys.stderr)
+        return EXIT_EXPORT
     except InputError as error:
         print(f"配置错误：{error}", file=sys.stderr)
-        return 2
-    print(render(analysis), end="")
-    return 0 if analysis.status == "certified" else 1
+        return EXIT_INPUT
+
+
+def _run_compare(args: argparse.Namespace) -> int:
+    """可选的历史 JSON 回归对比；不参与日常报告。"""
+
+    from .compare import compare_month
+    from .tui import month_shift
+
+    month = args.from_month
+    results = []
+    while month <= args.to_month:
+        path = args.v6_dir / f"{month}.json"
+        if not path.exists():
+            results.append({"month": month, "status": "missing-v6", "diffs": []})
+        else:
+            results.append(compare_month(args.config, month, path))
+        month = month_shift(month, 1)
+    failed = False
+    for result in results:
+        status = result["status"]
+        if status != "ok":
+            failed = True
+        print(f"{result['month']}  {status}")
+        for diff in result["diffs"][:20]:
+            print(
+                f"  {diff['section']}: {diff['key']}  "
+                f"new={diff['new']} v6={diff['v6']}"
+            )
+        if len(result["diffs"]) > 20:
+            print(f"  ... 还有 {len(result['diffs']) - 20} 条差异")
+    return EXIT_OK if not failed else EXIT_PENDING
+
+
+def _run_query(args: argparse.Namespace) -> int:
+    """分发 `query` 的子命令。"""
+
+    from .query import (
+        run_balance_query,
+        run_flow_query,
+        run_mismatches_query,
+        run_securities_query,
+        run_snapshot_query,
+    )
+
+    if args.query_command == "flow":
+        return run_flow_query(
+            args.config,
+            args.from_month,
+            args.to_month,
+            subject=args.subject,
+            account=args.account,
+            currency=args.currency,
+            output_format=args.format,
+            order=args.order,
+        )
+    if args.query_command == "snapshot":
+        return run_snapshot_query(
+            args.config,
+            args.date,
+            account=args.account,
+            currency=args.currency,
+            output_format=args.format,
+        )
+    if args.query_command == "balance":
+        return run_balance_query(
+            args.config,
+            args.subject,
+            from_text=args.from_month,
+            to_text=args.to_month,
+            output_format=args.format,
+        )
+    if args.query_command == "mismatches":
+        return run_mismatches_query(
+            args.config,
+            from_text=args.from_month,
+            to_text=args.to_month,
+            account=args.account,
+            output_format=args.format,
+        )
+    if args.query_command == "securities":
+        return run_securities_query(
+            args.config,
+            symbol=args.symbol,
+            account=args.account,
+            from_text=args.from_month,
+            to_text=args.to_month,
+            output_format=args.format,
+        )
+    raise InputError(f"未知查询命令：{args.query_command}")
 
 
 if __name__ == "__main__":

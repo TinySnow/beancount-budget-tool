@@ -4,6 +4,7 @@ import unicodedata
 from collections import defaultdict
 from decimal import Decimal
 
+from .audit import pending_text as _audit_pending
 from .model import Analysis
 
 
@@ -55,16 +56,9 @@ def _issue_text(issue) -> str:
 
 
 def _render_pending(analysis: Analysis) -> str:
-    header = (
-        f"{analysis.period_start:%Y-%m} 待审清单"
-        f"（共 {len(analysis.issues)} 条，统计截止 {analysis.as_of:%Y-%m-%d}）"
-    )
-    blocks = [header, ""]
-    for index, issue in enumerate(analysis.issues, start=1):
-        blocks.append(f"{index}. [{issue.code}]")
-        blocks.append(_issue_text(issue))
-        blocks.append("")
-    return "\n".join(blocks).rstrip() + "\n"
+    """待审清单统一交给 `audit.pending_text`，避免报告和 CLI 两套格式。"""
+
+    return _audit_pending(analysis)
 
 
 def _render_report(analysis: Analysis) -> str:
@@ -602,8 +596,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
             f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
-            "注：当前为里程碑 3c-6，已支持余额账户、流水账户和原币列示；"
-            "外币不折算、不参与 CNY 目标；证券、查询导出和终端界面尚未实现。",
+            "注：外币不折算、不参与报告币种目标；证券按成本列示，不做市值估值；"
+            "报告、查询、导出与终端界面共用同一套计算。",
         ]
     )
     return "\n".join(lines) + "\n"

@@ -1,4 +1,12 @@
-"""只读终端界面：月报、待审、账本热更新。"""
+"""只读终端界面：配置、待审、报告三种状态，账本热更新。
+
+设计边界：
+
+- TUI 只读：不编辑账本、不写配置；唯一写操作是用户显式按键导出。
+- 报告、待审、查询、导出都调用与 CLI 完全相同的函数，不另写计算。
+- 每秒检查配置、预算和所有 `.bean` 文件的 mtime，变化后自动重算。
+- 三种状态：`配置`、`待审`、`报告`；任意状态可随时切换。
+"""
 
 from __future__ import annotations
 
@@ -8,17 +16,29 @@ from datetime import date
 from pathlib import Path
 
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, VerticalScroll
 from textual.binding import Binding
+from textual.containers import VerticalScroll
 from textual.widgets import Footer, Header, Input, Static
 
-from .audit import certified_text, pending_text
+from .audit import (
+    certified_text,
+    group_issues,
+    issue_detail_text,
+    issue_group,
+    ordered_issues,
+    pending_text,
+)
 from .config import load_config
 from .engine import compute
 from .errors import InputError
+from .export import ExportError, export_text
+from .model import Analysis
 from .periods import cap_at, cycle_at
 from .plan import load_plan
 from .report import render, report_sections
+
+#: 待审页每条摘要最多显示的字数，超出截断，完整内容按 Enter 查看。
+_SUMMARY_WIDTH = 36
 
 
 def month_shift(month: str, delta: int) -> str:
@@ -35,8 +55,18 @@ def current_month() -> str:
     return f"{today:%Y-%m}"
 
 
+def month_last_day(month: str) -> date:
+    """返回某自然月的最后一天，作为工资周期模式的参考日。"""
+
+    year, month_number = (int(part) for part in month.split("-", 1))
+    return date(year, month_number, monthrange(year, month_number)[1])
+
+
 def salary_cycle_start(plan, month: str) -> date | None:
-    """返回某自然月内的工资周期起点；没有日期键时返回 None。"""
+    """返回某自然月内的工资周期起点；没有日期键时返回 None。
+
+    保留旧语义供测试和外部调用；新的周期导航使用 `cycle_start_for_date`。
+    """
 
     year, month_number = (int(part) for part in month.split("-", 1))
     starts = [
@@ -54,51 +84,216 @@ def salary_cycle_start(plan, month: str) -> date | None:
     return None
 
 
-def _snapshot(config_path: Path) -> dict[str, int]:
-    """记录 config、budget 和所有 .bean 的 mtime，用于热更新。"""
+def cycle_start_for_date(plan, reference: date) -> date | None:
+    """返回参考日所在（或之前最近一个）发薪周期起点。
 
-    paths: set[Path] = set()
+    工资拖欠时没有新的周期键，本周期一直开放，因此这里取「≤参考日的
+    最后一个日期键」，不会编造未来发薪日。
+    """
+
+    date_rules = [rule.date for rule in plan.rules if not rule.is_month]
+    prior = [item for item in date_rules if item <= reference]
+    if not prior:
+        return None
+    return max(prior)
+
+
+def cycle_dates(plan) -> tuple[date, ...]:
+    """所有发薪周期起点，按日期升序。"""
+
+    return tuple(
+        sorted(rule.date for rule in plan.rules if not rule.is_month)
+    )
+
+
+def parse_jump(text: str) -> tuple[str, date | None]:
+    """解析跳转输入：`YYYY-MM` 返回月份，`YYYY-MM-DD` 返回精确日期。"""
+
+    value = text.strip()
+    if not value:
+        raise InputError("请输入月份 YYYY-MM 或日期 YYYY-MM-DD")
     try:
-        config = load_config(config_path)
-    except InputError:
-        return {}
-    paths.update({config.path, config.budgets, config.ledger})
-    if config.ledger.parent.is_dir():
-        paths.update(config.ledger.parent.rglob("*.bean"))
-    snapshot: dict[str, int] = {}
-    for path in paths:
-        try:
-            snapshot[str(path)] = os.stat(path).st_mtime_ns
-        except OSError:
-            continue
-    return snapshot
+        if len(value) == 7:
+            year, month_number = (int(part) for part in value.split("-", 1))
+            if not 1 <= month_number <= 12:
+                raise InputError(f"月份超出范围：{value}")
+            date(year, month_number, 1)
+            return value, None
+        if len(value) == 10:
+            parsed = date.fromisoformat(value)
+            return f"{parsed:%Y-%m}", parsed
+    except (ValueError, TypeError) as exc:
+        raise InputError(f"无法识别的日期：{value}（用 YYYY-MM 或 YYYY-MM-DD）") from exc
+    raise InputError(f"无法识别的日期：{value}（用 YYYY-MM 或 YYYY-MM-DD）")
+
+
+def render_config_summary(config) -> str:
+    """配置状态页：展示生效的结构化配置，只读。
+
+    只展示会影响计算口径的字段，不展示账本内容；路径用用户自己的路径。
+    """
+
+    accounts = config.accounts
+    kinds: dict[str, int] = {}
+    payable_false = 0
+    for rule in accounts.values():
+        kinds[rule.kind] = kinds.get(rule.kind, 0) + 1
+        if not rule.payable:
+            payable_false += 1
+    lines = [
+        "配置状态（只读）",
+        "",
+        "【输入】",
+        f"  配置文件：{config.path}",
+        f"  账本：{config.ledger}",
+        f"  预算文件：{config.budgets}",
+        f"  起算日：{config.cutover:%Y-%m-%d}",
+        "",
+        "【默认值】",
+        f"  默认收入用途（DIBS）：{config.income_purpose}",
+        f"  默认支出用途（DEBS）：{config.expense_purpose}",
+        f"  默认消费类别：{config.expense_category}",
+        f"  默认收入类别：{config.income_category}",
+        "",
+        "【报告口径】",
+        f"  周期模式：{'按发薪周期' if config.cycle_mode == 'salary' else '按自然月'}",
+        f"  报告币种：{config.currency}",
+        f"  调试模式：{'开启' if config.debug else '关闭'}",
+        "",
+        "【账户声明】",
+        f"  已声明账户：{len(accounts)} 个"
+        f"（余额 {kinds.get('balance', 0)}、流水 {kinds.get('flow', 0)}、"
+        f"证券 {kinds.get('securities', 0)}）",
+        f"  不可支付账户：{payable_false} 个",
+        f"  期初拆分条目：{len(config.opening)} 条",
+    ]
+    if config.conversions:
+        symbols = "、".join(
+            symbol for rule in config.conversions for symbol in rule.symbols
+        )
+        lines.append(f"  本金保全转换：{len(config.conversions)} 组（{symbols}）")
+    lines.extend(
+        [
+            "",
+            "【按键】",
+            "  p 回到待审/报告；s 关闭配置；q 退出",
+            "  配置和账本在外部编辑，保存后会自动重算。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _short(text: str, width: int = _SUMMARY_WIDTH) -> str:
+    """把一行摘要截断到指定宽度，避免待审列表被长句撑散。"""
+
+    value = " ".join(text.split())
+    if len(value) <= width:
+        return value
+    return value[: width - 1] + "…"
+
+
+def pending_page_text(
+    analysis: Analysis,
+    *,
+    group: str | None = None,
+    index: int = 0,
+    detail: bool = False,
+) -> str:
+    """待审状态页文本：修复计划 + 筛选 + 当前条目 + 完整建议。
+
+    抽成纯函数，方便测试，也保证 CLI 和 TUI 的排序、分组、四段建议一致。
+    """
+
+    issues = tuple(analysis.issues)
+    ordered = ordered_issues(analysis)
+    if group is None:
+        items = list(ordered)
+    else:
+        items = [
+            issue for issue in ordered if issue_group(issue)[0] == group
+        ]
+        if not items and ordered:
+            # 筛选键已失效（重算后根因变化），回退到全部。
+            group = None
+            items = list(ordered)
+    if items:
+        index = min(max(index, 0), len(items) - 1)
+    else:
+        index = 0
+
+    as_of = getattr(analysis, "as_of", None)
+    header = (
+        f"{analysis.period_start:%Y-%m-%d} 待审清单"
+        f"（共 {len(issues)} 条"
+        + (f"，统计截止 {as_of:%Y-%m-%d}）" if as_of is not None else "）")
+    )
+    lines = [header, "", "【修复计划】"]
+    groups = group_issues(analysis)
+    for number, item in enumerate(groups, start=1):
+        mark = ">" if group == item.key else " "
+        lines.append(f" {mark} {number}. {item.label} · {item.count} 条")
+    if not groups:
+        lines.append("  （没有待审项）")
+    lines.append("")
+
+    label = "全部"
+    if group is not None:
+        label = next(
+            (item.label for item in groups if item.key == group), group
+        )
+    lines.append(
+        f"筛选：{label}（当前 {len(items)} 条 / 共 {len(issues)} 条）；"
+        "t 切换根因，↑↓ 选择，Enter 查看完整建议"
+    )
+    lines.append("")
+
+    if not items:
+        lines.append("（当前筛选下没有待审项）")
+        return "\n".join(lines)
+
+    if detail:
+        lines.append(issue_detail_text(items[index], index + 1, len(items)))
+        return "\n".join(lines)
+
+    lines.append("【待审条目】")
+    for number, issue in enumerate(items, start=1):
+        mark = ">" if number - 1 == index else " "
+        location = str(issue.at) if issue.at is not None else "未知位置"
+        lines.append(
+            f" {mark} {number:>3}. [{issue.code}] {location}"
+        )
+        lines.append(f"      问题：{_short(issue.problem)}")
+    return "\n".join(lines)
 
 
 class BudgetTui(App):
-    """只读总览；不编辑账本，不写文件。"""
+    """只读终端界面；不编辑账本，除显式导出外不写文件。"""
 
     TITLE = "Beancount 预算"
     CSS = """
     Screen { layout: vertical; }
     #main-pane { height: 1fr; border: solid $accent; }
     #body { padding: 1 2; width: 100%; }
-    #flow-input { display: none; }
+    #action-input { display: none; }
     """
     BINDINGS = [
         Binding("q", "quit", "退出"),
         Binding("r", "reload", "重算"),
-        Binding("p", "toggle_pending", "报告/待审"),
-        Binding("f", "query_flow", "查流水"),
-        Binding("escape", "close_query", "关闭查询", show=False),
-        Binding("left", "prev_section", "", show=False),
-        Binding(
-            "right", "next_section", "切换分区", key_display="←/→"
-        ),
-        Binding("[", "prev_month", "", show=False),
-        Binding(
-            "]", "next_month", "切换月份", key_display="[/]"
-        ),
+        Binding("p", "toggle_pending", "待审/报告"),
+        Binding("s", "toggle_config", "配置"),
+        Binding("e", "export", "导出", show=False),
+        Binding("g", "goto_date", "跳转日期", show=False),
         Binding("c", "toggle_cycle", "自然月/工资周期"),
+        Binding("t", "filter_group", "筛选根因", show=False),
+        Binding("f", "query_flow", "查流水"),
+        Binding("escape", "close_overlay", "返回", show=False),
+        Binding("enter", "open_detail", "查看建议", show=False),
+        Binding("left", "prev_section", "", show=False),
+        Binding("right", "next_section", "切换分区", key_display="←/→"),
+        Binding("[", "prev_period", "", show=False),
+        Binding("]", "next_period", "切换周期", key_display="[/]"),
+        Binding("up", "move_up", "", show=False),
+        Binding("down", "move_down", "", show=False),
     ]
 
     def __init__(self, config_path: Path, month: str | None = None) -> None:
@@ -107,12 +302,23 @@ class BudgetTui(App):
         self.month = month or current_month()
         self._snapshot: dict[str, int] = {}
         self._show_pending = False
+        self._show_config = False
         self._salary_cycle = False
+        self._reference_date: date | None = None
         self._status = ""
+        self._message = ""
+        self._last_message = ""
         self._report = "载入中…"
         self._pending = "载入中…"
+        self._config_text = "载入中…"
         self._sections: tuple[tuple[str, str], ...] = ()
         self._section_index = 0
+        self._analysis: Analysis | None = None
+        self._plan = None
+        self._pending_group: str | None = None
+        self._pending_index = 0
+        self._pending_detail = False
+        self._input_mode: str | None = None
         self._show_query = False
         self._query_text = ""
         self._query_subject = ""
@@ -124,7 +330,7 @@ class BudgetTui(App):
         yield Header()
         with VerticalScroll(id="main-pane"):
             yield Static("载入中…", id="body", markup=False)
-        yield Input(placeholder="预算科目，例如 生活费；回车查询，Esc 返回", id="flow-input")
+        yield Input(placeholder="预算科目，例如 生活费；回车查询，Esc 返回", id="action-input")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -138,39 +344,47 @@ class BudgetTui(App):
             self._snapshot = current
             self.refresh_view()
 
+    # ------------------------------------------------------------ 计算与刷新
+
+    def _reference(self) -> date:
+        """工资周期模式的参考日：用户跳转过的日期，或当前月份最后一天。"""
+
+        if self._reference_date is not None:
+            return self._reference_date
+        return month_last_day(self.month)
+
     def refresh_view(self) -> None:
-        cycle_start = None
+        """读取输入并重算；任何错误都落到可读的界面文本。"""
+
+        try:
+            config = load_config(self.config_path)
+            plan = load_plan(config.budgets)
+        except InputError as error:
+            self._report = f"配置错误：{error}"
+            self._pending = "修好 config.yml / budget.yml 后自动重算。"
+            self._config_text = self._report
+            self._sections = ()
+            self._status = "配置错误"
+            self._update_view()
+            return
+        self._plan = plan
+        self._config_text = render_config_summary(config)
+
+        cycle_start: date | None = None
         if self._salary_cycle:
-            try:
-                config = load_config(self.config_path)
-                plan = load_plan(config.budgets)
-                self._plan = plan
-                cycle_start = salary_cycle_start(plan, self.month)
-            except InputError as error:
-                self._report = f"配置错误：{error}"
-                self._pending = "修好 config.yml 后自动重算。"
-                self._status = "配置错误"
-                self._update_view()
-                return
+            cycle_start = cycle_start_for_date(plan, self._reference())
             if cycle_start is None:
                 self._report = (
-                    f"{self.month} 没有工资周期键。\n\n"
-                    "在 budget.yml 里为这个月写一个 `YYYY-MM-DD` 周期键。"
+                    "还没有任何发薪周期键。\n\n"
+                    "在 budget.yml 里写一个 `YYYY-MM-DD` 周期键，"
+                    "或按 p 回报告状态改用自然月。"
                 )
                 self._pending = "没有可显示的工资周期。"
                 self._status = "无周期"
+                self._analysis = None
                 self._update_view()
                 return
-            cap = cycle_at(self._plan, cycle_start)
-            if cap is None or cap.end is None:
-                self._report = (
-                    f"{cycle_start:%Y-%m-%d} 开始的工资周期没有结束日期。\n\n"
-                    "在 budget.yml 里补下一个 `YYYY-MM-DD` 周期键，才能确定本周期截止日。"
-                )
-                self._pending = "缺少下一个工资周期键。"
-                self._status = "周期未完成"
-                self._update_view()
-                return
+
         try:
             analysis = compute(
                 self.config_path,
@@ -179,23 +393,24 @@ class BudgetTui(App):
                 collect_all=True,
             )
         except InputError as error:
-            self.sub_title = f"{self.month} · 配置错误"
             self._report = f"配置错误：{error}"
-            self._pending = "修好 config.yml 后自动重算。"
+            self._pending = "修好配置后自动重算。"
+            self._status = "配置错误"
+            self._analysis = None
             self._update_view()
             return
         except Exception as error:  # 不让一次坏账本杀掉整个 TUI
-            self.sub_title = f"{self.month} · 计算失败"
             self._report = f"计算失败：{error}"
             self._pending = "修好账本后自动重算。"
+            self._status = "计算失败"
+            self._analysis = None
             self._update_view()
             return
 
+        self._analysis = analysis
         status = "已认证" if analysis.status == "certified" else "待审"
         self._query_start = analysis.period_start
         self._query_end = analysis.as_of
-        self.sub_title = f"{self.month} · {status}"
-        self._report = render(analysis)
         old_section = (
             self._sections[self._section_index][0]
             if self._sections and self._section_index < len(self._sections)
@@ -207,10 +422,9 @@ class BudgetTui(App):
             self._sections = ()
         titles = [title for title, _text in self._sections]
         self._section_index = (
-            titles.index(old_section)
-            if old_section in titles
-            else 0
+            titles.index(old_section) if old_section in titles else 0
         )
+        self._report = render(analysis)
         self._pending = (
             pending_text(analysis)
             if analysis.status == "pending"
@@ -219,15 +433,54 @@ class BudgetTui(App):
         if status != self._status:
             self._show_pending = analysis.status == "pending"
         self._status = status
+        self._clamp_pending()
+        # 热更新时保留用户所在的配置/查询状态，只刷新数据。
         self._update_view()
 
+    def _clamp_pending(self) -> None:
+        """重算后把待审选择夹回有效范围。"""
+
+        if self._analysis is None:
+            return
+        choices = {item.key for item in group_issues(self._analysis)}
+        if self._pending_group is not None and self._pending_group not in choices:
+            self._pending_group = None
+        items = self._pending_items()
+        if items:
+            self._pending_index = min(self._pending_index, len(items) - 1)
+        else:
+            self._pending_index = 0
+
+    def _pending_items(self):
+        """当前筛选下的待审条目，顺序与待审页一致。"""
+
+        if self._analysis is None:
+            return []
+        ordered = list(ordered_issues(self._analysis))
+        if self._pending_group is None:
+            return ordered
+        return [
+            issue
+            for issue in ordered
+            if issue_group(issue)[0] == self._pending_group
+        ]
+
     def _update_view(self) -> None:
-        section_title = ""
+        """根据当前状态渲染正文。"""
+
         if self._show_query:
             text = self._query_text
             view = f"流水 · {self._query_subject}"
-        elif self._show_pending:
-            text = self._pending
+        elif self._show_config:
+            text = self._config_text
+            view = "配置"
+        elif self._show_pending and self._analysis is not None:
+            text = pending_page_text(
+                self._analysis,
+                group=self._pending_group,
+                index=self._pending_index,
+                detail=self._pending_detail,
+            )
             view = "待审"
         elif self._sections:
             section_title, text = self._sections[self._section_index]
@@ -235,22 +488,227 @@ class BudgetTui(App):
         else:
             text = self._report
             view = "报告"
+        if self._message:
+            text = f"{self._message}\n\n{text}"
+            self._message = ""
         self.query_one("#body", Static).update(text)
         mode = "工资周期" if self._salary_cycle else "自然月"
-        self.sub_title = f"{self.month} · {mode} · {self._status or '载入中'} · {view}"
+        if self._salary_cycle:
+            period_text = self._salary_period_text()
+        else:
+            period_text = self.month
+        self.sub_title = f"{period_text} · {mode} · {self._status or '载入中'} · {view}"
+
+    def _salary_period_text(self) -> str:
+        """工资周期模式下标题里的周期区间。"""
+
+        if self._plan is None:
+            return self.month
+        start = cycle_start_for_date(self._plan, self._reference())
+        if start is None:
+            return self.month
+        cap = cycle_at(self._plan, start)
+        if cap is None or cap.end is None:
+            return f"{start:%Y-%m-%d} ~ 未结束"
+        return f"{start:%Y-%m-%d} ~ {cap.end:%Y-%m-%d}"
+
+    def _set_message(self, message: str) -> None:
+        self._message = message
+        self._last_message = message
+        self._update_view()
+
+    # ------------------------------------------------------------ 状态切换
+
+    def action_toggle_pending(self) -> None:
+        self._show_config = False
+        self._show_query = False
+        if self._analysis is not None and self._analysis.status == "pending":
+            self._show_pending = True
+        else:
+            self._show_pending = not self._show_pending
+        self._pending_detail = False
+        self._update_view()
+
+    def action_toggle_config(self) -> None:
+        self._show_config = not self._show_config
+        self._show_query = False
+        self._update_view()
+
+    def action_close_overlay(self) -> None:
+        input_widget = self.query_one("#action-input", Input)
+        if input_widget.display:
+            input_widget.display = False
+            self._input_mode = None
+            input_widget.value = ""
+            self.query_one("#main-pane").focus()
+            return
+        if self._pending_detail:
+            self._pending_detail = False
+            self._update_view()
+            return
+        if self._show_query:
+            self.action_close_query()
+            return
+        if self._show_config:
+            self._show_config = False
+            self._update_view()
+
+    def action_open_detail(self) -> None:
+        if self._show_pending and self._analysis is not None:
+            self._pending_detail = not self._pending_detail
+            self._update_view()
+
+    # ------------------------------------------------------------ 分区与周期
+
+    def action_next_section(self) -> None:
+        if self._sections and not self._show_pending and not self._show_config:
+            self._section_index = (self._section_index + 1) % len(self._sections)
+            self._update_view()
+
+    def action_prev_section(self) -> None:
+        if self._sections and not self._show_pending and not self._show_config:
+            self._section_index = (self._section_index - 1) % len(self._sections)
+            self._update_view()
+
+    def action_move_up(self) -> None:
+        if self._show_pending and self._analysis is not None:
+            if self._pending_index > 0:
+                self._pending_index -= 1
+            self._update_view()
+            return
+        self.query_one("#main-pane").scroll_up()
+
+    def action_move_down(self) -> None:
+        if self._show_pending and self._analysis is not None:
+            items = self._pending_items()
+            if self._pending_index + 1 < len(items):
+                self._pending_index += 1
+            self._update_view()
+            return
+        self.query_one("#main-pane").scroll_down()
+
+    def action_filter_group(self) -> None:
+        """在「全部」和各根因组之间循环切换筛选。"""
+
+        if self._analysis is None or self._analysis.status != "pending":
+            return
+        self._show_pending = True
+        keys = [None, *(item.key for item in group_issues(self._analysis))]
+        try:
+            position = keys.index(self._pending_group)
+        except ValueError:
+            position = 0
+        self._pending_group = keys[(position + 1) % len(keys)]
+        self._pending_index = 0
+        self._pending_detail = False
+        self._update_view()
+
+    def action_prev_period(self) -> None:
+        if self._salary_cycle:
+            self._jump_cycle(-1)
+        else:
+            self.month = month_shift(self.month, -1)
+            self._reference_date = None
+            self.refresh_view()
+
+    def action_next_period(self) -> None:
+        if self._salary_cycle:
+            self._jump_cycle(1)
+        else:
+            self.month = month_shift(self.month, 1)
+            self._reference_date = None
+            self.refresh_view()
+
+    def _jump_cycle(self, delta: int) -> None:
+        """按发薪周期前后跳转；工资拖欠时停留在当前开放周期。"""
+
+        if self._plan is None:
+            return
+        dates = cycle_dates(self._plan)
+        if not dates:
+            self._set_message("budget.yml 里没有发薪周期键")
+            return
+        current = cycle_start_for_date(self._plan, self._reference())
+        if current is None:
+            current = dates[0]
+            self._reference_date = current
+            self.refresh_view()
+            return
+        if current in dates:
+            position = dates.index(current) + delta
+            if 0 <= position < len(dates):
+                self._reference_date = dates[position]
+                self.month = f"{dates[position]:%Y-%m}"
+                self.refresh_view()
+                return
+        self._set_message("已经到最早/最晚的工资周期")
+
+    def action_toggle_cycle(self) -> None:
+        self._salary_cycle = not self._salary_cycle
+        if self._salary_cycle:
+            self._reference_date = month_last_day(self.month)
+        self.refresh_view()
+
+    def action_goto_date(self) -> None:
+        self._open_input("date", "输入月份 YYYY-MM 或日期 YYYY-MM-DD，回车跳转")
+
+    def action_reload(self) -> None:
+        self._snapshot = _snapshot(self.config_path)
+        self.refresh_view()
+
+    # ------------------------------------------------------------ 导出
+
+    def action_export(self) -> None:
+        self._open_input(
+            "export", "输入导出路径（.json / .csv，其他按文本），回车导出"
+        )
+
+    def _do_export(self, path_text: str) -> None:
+        """TUI 导出走和 CLI 相同的 `export_text`。"""
+
+        if not path_text.strip():
+            self._set_message("导出已取消：路径为空")
+            return
+        target = Path(path_text.strip()).expanduser()
+        suffix = target.suffix.lower()
+        fmt = "json" if suffix == ".json" else "csv" if suffix == ".csv" else "text"
+        kind = "issues" if self._show_pending else "report"
+        if self._analysis is None:
+            self._set_message("导出失败：还没有计算结果")
+            return
+        try:
+            export_text(
+                self._analysis,
+                kind,
+                fmt,
+                pending=self._show_pending,
+                path=target,
+            )
+        except ExportError as error:
+            self._set_message(f"导出失败：{error}")
+            return
+        self._set_message(f"已导出：{target}")
+
+    # ------------------------------------------------------------ 查流水
 
     def action_query_flow(self) -> None:
         self._query_return_pending = self._show_pending
-        input_widget = self.query_one("#flow-input", Input)
-        input_widget.display = True
-        input_widget.focus()
+        self._open_input(
+            "flow", "预算科目，例如 生活费；回车查询，Esc 返回"
+        )
+
+    def _open_input(self, mode: str, placeholder: str) -> None:
+        self._input_mode = mode
+        widget = self.query_one("#action-input", Input)
+        widget.placeholder = placeholder
+        widget.value = ""
+        widget.display = True
+        widget.focus()
 
     def _run_query(self, text: str) -> None:
         subject = text.strip()
-        if not subject:
+        if not subject or self._query_start is None or self._query_end is None:
             self.action_close_query()
-            return
-        if self._query_start is None or self._query_end is None:
             return
         from .query import QueryFlowResult, query_flow, render_flow_text
 
@@ -273,56 +731,57 @@ class BudgetTui(App):
             else:
                 self._query_text = "查询失败：没有可用结果"
         self._show_query = True
+        self._show_config = False
         self._query_subject = subject
-        self.query_one("#flow-input", Input).display = False
-        self.query_one("#main-pane").focus()
         self._update_view()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id != "flow-input":
+        if event.input.id != "action-input":
             return
-        self._run_query(event.value)
+        text = event.value
+        mode = self._input_mode
+        event.input.display = False
+        self._input_mode = None
+        self.query_one("#main-pane").focus()
+        if mode == "flow":
+            self._run_query(text)
+        elif mode == "date":
+            try:
+                month, exact = parse_jump(text)
+            except (InputError, ValueError) as error:
+                self._set_message(f"跳转失败：{error}")
+                return
+            self.month = month
+            self._reference_date = exact
+            self.refresh_view()
+            self._set_message(f"已跳转到 {exact.isoformat() if exact else month}")
+        elif mode == "export":
+            self._do_export(text)
 
-    def action_close_query(self, keep_text: bool = False) -> None:
-        input_widget = self.query_one("#flow-input", Input)
-        input_widget.display = False
-        if not keep_text:
-            input_widget.value = ""
+    def action_close_query(self) -> None:
         self._show_query = False
         self._show_pending = self._query_return_pending
-        self.query_one("#main-pane").focus()
         self._update_view()
 
-    def action_reload(self) -> None:
-        self._snapshot = _snapshot(self.config_path)
-        self.refresh_view()
 
-    def action_toggle_pending(self) -> None:
-        self._show_query = False
-        self._show_pending = not self._show_pending
-        self._update_view()
+def _snapshot(config_path: Path) -> dict[str, int]:
+    """记录 config、budget 和所有 .bean 的 mtime，用于热更新。"""
 
-    def action_next_section(self) -> None:
-        if self._sections and not self._show_pending:
-            self._section_index = (self._section_index + 1) % len(self._sections)
-            self._update_view()
-
-    def action_prev_section(self) -> None:
-        if self._sections and not self._show_pending:
-            self._section_index = (self._section_index - 1) % len(self._sections)
-            self._update_view()
-
-    def action_toggle_cycle(self) -> None:
-        self._salary_cycle = not self._salary_cycle
-        self.refresh_view()
-
-    def action_prev_month(self) -> None:
-        self.month = month_shift(self.month, -1)
-        self.refresh_view()
-
-    def action_next_month(self) -> None:
-        self.month = month_shift(self.month, 1)
-        self.refresh_view()
+    paths: set[Path] = set()
+    try:
+        config = load_config(config_path)
+    except InputError:
+        return {}
+    paths.update({config.path, config.budgets, config.ledger})
+    if config.ledger.parent.is_dir():
+        paths.update(config.ledger.parent.rglob("*.bean"))
+    snapshot: dict[str, int] = {}
+    for path in paths:
+        try:
+            snapshot[str(path)] = os.stat(path).st_mtime_ns
+        except OSError:
+            continue
+    return snapshot
 
 
 def run_tui(config_path: Path, month: str | None = None) -> None:

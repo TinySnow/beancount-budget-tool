@@ -81,13 +81,14 @@ class Target:
 
 @dataclass(frozen=True)
 class PeriodRule:
-    """budget.yml 的一条计划条目。"""
+    """budget.yml 的一条计划条目，source 指向实际文件和行号。"""
 
     key: str
     date: date
     is_month: bool
     allocation: dict[str, Target]
     expense: dict[str, Target]
+    source: Source | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,33 @@ class SecurityRealizedRow:
     fund: str
     currency: str
     amount: Decimal
+
+
+@dataclass(frozen=True)
+class SecurityLotEvent:
+    """证券成本批次的一笔变动，供批次查询复用同一套计算。
+
+    `quantity` 为正表示取得（买入、拆分增加、转换买入），为负表示减少
+    （卖出、拆分减少、转换到期）。`cost_total` 是这次变动对应的成本金额，
+    始终为正；`realized` 只在卖出和到期结息时给出已实现盈亏。
+    """
+
+    date: date
+    kind: str
+    account: str
+    symbol: str
+    fund: str
+    currency: str
+    quantity: Decimal
+    cost_unit: Decimal
+    cost_total: Decimal
+    lot_date: date
+    price_unit: Decimal | None = None
+    proceeds: Decimal | None = None
+    fee: Decimal = Decimal("0")
+    realized: Decimal = Decimal("0")
+    source: Source | None = None
+    description: str = ""
 
 
 @dataclass(frozen=True)

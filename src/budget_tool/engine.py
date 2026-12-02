@@ -40,6 +40,7 @@ from .model import (
     Issue,
     LimitRow,
     SecurityHoldingRow,
+    SecurityLotEvent,
     SecurityRealizedRow,
     TrackingRow,
     UnbudgetedRow,
@@ -295,18 +296,30 @@ def compute(
     month: str | None = None,
     cycle_start: str | None = None,
     *,
+    as_of_date: str | None = None,
     collect_all: bool = False,
     trace: list[BalanceTrace] | None = None,
     flow_trace: list[FlowBookEvent] | None = None,
+    security_trace: list[SecurityLotEvent] | None = None,
 ) -> Analysis:
     """读入三份输入，算出月报或发薪周期报告。
 
     `collect_all=True` 用于待审巡检：跳过出问题的交易继续扫，尽量列出全部
     待审项；此时数字不可信，只用于补标签。
+
+    `as_of_date` 把统计截止日提前到指定日期，用于「任意日期快照」和跨期
+    查询。程序只会读到该日期为止的账本，绝不会用未来交易回填；日期晚于
+    今天时按今天处理，避免看到不存在的数据。
     """
 
     config = load_config(Path(config_path))
     plan = load_plan(config.budgets)
+    requested_as_of: date | None = None
+    if as_of_date is not None:
+        try:
+            requested_as_of = date.fromisoformat(as_of_date)
+        except ValueError as exc:
+            raise InputError("`--date` 必须是 YYYY-MM-DD") from exc
 
     if cycle_start is not None:
         try:
@@ -319,6 +332,15 @@ def compute(
         end = cap.end
         today = date.today()
         as_of = end if end is not None and end <= today else today
+        if requested_as_of is not None:
+            if requested_as_of < start:
+                raise InputError(
+                    "统计截止日不能早于周期起点", f"{as_of_date} < {cycle_start}"
+                )
+            as_of = min(requested_as_of, today)
+            # 周期还没结束时，截止日不能越过周期起点之后。
+            if end is not None:
+                as_of = min(as_of, end)
         if as_of < start:
             raise InputError("这个周期还没有开始")
         mode = "salary"
@@ -327,6 +349,12 @@ def compute(
         if month is None:
             raise InputError("请提供 --month 或 --cycle")
         start, end, as_of = month_bounds(month)
+        if requested_as_of is not None:
+            if requested_as_of < start:
+                raise InputError(
+                    "统计截止日不能早于报告月份的第一天", f"{as_of_date} < {start}"
+                )
+            as_of = min(requested_as_of, end, date.today())
         mode = "month"
         cap = cap_at(plan, as_of)
         period_end = end
@@ -365,6 +393,7 @@ def compute(
         flow_events=[],
         holdings={},
         realized={},
+        security_events=[],
         conversion_contracts={},
     )
     balances = state.balances
@@ -474,6 +503,8 @@ def compute(
 
     if flow_trace is not None:
         flow_trace.extend(state.flow_events)
+    if security_trace is not None:
+        security_trace.extend(state.security_events)
 
     for boundary in pending_boundaries:
         snapshots[boundary] = dict(balances)

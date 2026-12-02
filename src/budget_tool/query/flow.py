@@ -8,11 +8,11 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-from .audit import pending_text
-from .engine import compute
-from .errors import InputError
-from .model import Analysis, FlowBookEvent, Source
-from .state import BalanceTrace
+from ..audit import pending_text
+from ..engine import compute
+from ..errors import InputError
+from ..model import Analysis, FlowBookEvent, Source
+from ..state import BalanceTrace
 
 
 @dataclass(frozen=True)
@@ -87,10 +87,13 @@ def query_flow(
     account: str | None = None,
     currency: str | None = None,
     order: str = "desc",
+    as_of_date: str | None = None,
 ) -> QueryFlowResult | object:
     """查询某个用途/账户在区间内的逐笔余额变化。
 
     返回 `Analysis` 表示待审，调用方只展示待审原因，不展示数字。
+    `as_of_date` 用于把统计截止日提前到区间终点，避免区间之后的交易
+    影响待审判断；默认按目标月份的月末。
     """
 
     start = _start_date(from_month)
@@ -105,6 +108,7 @@ def query_flow(
     analysis = compute(
         config_path,
         target_month,
+        as_of_date=as_of_date,
         trace=trace,
         flow_trace=flow_trace,
         collect_all=True,

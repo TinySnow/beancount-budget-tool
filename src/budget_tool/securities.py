@@ -11,7 +11,7 @@ from .diagnostics import _money_text
 from .errors import RuleError
 from .ledger import Transaction
 from .legs import Leg, _account_kind, _add, _full, _signed
-from .model import FlowEvent
+from .model import FlowEvent, SecurityLotEvent
 from .state import ConversionContract, EngineState
 
 
@@ -33,6 +33,56 @@ def _security_fund(config, leg: Leg) -> str:
             "给证券账户配默认 fund，或在证券分录下显式写 fund",
         )
     return fund
+
+
+def _event_description(transaction: Transaction) -> str:
+    """交易摘要，写入批次事件，查询时和账本对照。"""
+
+    return f"{transaction.payee} {transaction.narration}".strip()
+
+
+def _record_lot_event(
+    state: EngineState,
+    transaction: Transaction,
+    *,
+    kind: str,
+    leg: Leg,
+    fund: str,
+    quantity: Decimal,
+    cost_unit: Decimal,
+    cost_total: Decimal,
+    lot_date: date,
+    price_unit: Decimal | None = None,
+    proceeds: Decimal | None = None,
+    fee: Decimal = Decimal("0"),
+    realized: Decimal = Decimal("0"),
+) -> None:
+    """记录一笔成本批次变动，供 `query securities` 复用同一套计算。
+
+    只做记录，不改变任何预算余额；事件只在调用方显式要求追踪时才会被
+    `compute(security_trace=...)` 取走，普通报告不受影响。
+    """
+
+    state.security_events.append(
+        SecurityLotEvent(
+            date=transaction.date,
+            kind=kind,
+            account=leg.account,
+            symbol=leg.currency,
+            fund=fund,
+            currency=leg.cost_currency or leg.currency,
+            quantity=quantity,
+            cost_unit=cost_unit,
+            cost_total=cost_total,
+            lot_date=lot_date,
+            price_unit=price_unit,
+            proceeds=proceeds,
+            fee=fee,
+            realized=realized,
+            source=transaction.source,
+            description=_event_description(transaction),
+        )
+    )
 
 
 def _security_lot_details(
@@ -142,6 +192,28 @@ def _apply_security_split(
     )
     q, c = holdings.get(new_key, (Decimal("0"), Decimal("0")))
     holdings[new_key] = (q + abs(new.number), c + abs(new_cost))
+    _record_lot_event(
+        state,
+        transaction,
+        kind="split_out",
+        leg=old,
+        fund=old_fund,
+        quantity=-abs(old.number),
+        cost_unit=old.cost_number,
+        cost_total=old_cost,
+        lot_date=old.cost_date or transaction.date,
+    )
+    _record_lot_event(
+        state,
+        transaction,
+        kind="split_in",
+        leg=new,
+        fund=new_fund,
+        quantity=abs(new.number),
+        cost_unit=new.cost_number,
+        cost_total=new_cost,
+        lot_date=new.cost_date or transaction.date,
+    )
     return Decimal("0"), Decimal("0")
 
 
@@ -380,7 +452,10 @@ def _apply_conversion(
         holding_parts: list[
             tuple[tuple[str, str, str, str, date, Decimal], Decimal]
         ] = []
-        for leg in security_legs:
+        # 手续费按各证券腿本金比例分摊，只用于批次查询展示，不影响预算。
+        conversion_costs = [abs(leg.number) * leg.cost_number for leg in security_legs]
+        conversion_fee_parts = _allocate(fee_total, conversion_costs)
+        for leg, fee_part in zip(security_legs, conversion_fee_parts):
             leg_quantity = abs(leg.number)
             leg_cost = leg_quantity * leg.cost_number
             security_fund = _security_fund(config, leg)
@@ -400,6 +475,18 @@ def _apply_conversion(
                 old_cost + leg_cost,
             )
             holding_parts.append((holding_key, leg_quantity))
+            _record_lot_event(
+                state,
+                transaction,
+                kind="conversion_buy",
+                leg=leg,
+                fund=security_fund,
+                quantity=leg_quantity,
+                cost_unit=leg.cost_number,
+                cost_total=leg_cost,
+                lot_date=leg.cost_date or transaction.date,
+                fee=fee_part,
+            )
         state.conversion_contracts[key] = ConversionContract(
             key=key,
             symbol=primary.currency,
@@ -484,15 +571,31 @@ def _apply_conversion(
                 "到期证券持仓不足",
                 "检查买入和到期数量",
             )
+        unit_cost = old_cost / old_quantity if old_quantity else Decimal("0")
         new_quantity = old_quantity - contract_quantity
         if new_quantity == 0:
             state.holdings.pop(holding_key, None)
         else:
-            unit_cost = old_cost / old_quantity if old_quantity else Decimal("0")
             state.holdings[holding_key] = (
                 new_quantity,
                 old_cost - unit_cost * contract_quantity,
             )
+        state.security_events.append(
+            SecurityLotEvent(
+                date=transaction.date,
+                kind="conversion_maturity",
+                account=holding_key[0],
+                symbol=holding_key[1],
+                fund=holding_key[2],
+                currency=holding_key[3],
+                quantity=-contract_quantity,
+                cost_unit=unit_cost,
+                cost_total=unit_cost * contract_quantity,
+                lot_date=holding_key[4],
+                source=transaction.source,
+                description=_event_description(transaction),
+            )
+        )
     for fund, amount in contract.principal:
         _add_cash(state, transaction, cash.account, fund, cash.currency, amount)
     if expected_interest:
@@ -528,6 +631,26 @@ def _apply_conversion(
     state.realized[realized_key] = (
         state.realized.get(realized_key, Decimal("0")) + expected_interest
     )
+    if expected_interest:
+        state.security_events.append(
+            SecurityLotEvent(
+                date=transaction.date,
+                kind="conversion_interest",
+                account=primary.account,
+                symbol=primary.currency,
+                fund=contract.holding_parts[0][0][2],
+                currency=config.currency,
+                quantity=Decimal("0"),
+                cost_unit=Decimal("0"),
+                cost_total=Decimal("0"),
+                lot_date=primary.cost_date or transaction.date,
+                proceeds=expected_interest,
+                fee=fee_total,
+                realized=expected_interest,
+                source=transaction.source,
+                description=_event_description(transaction),
+            )
+        )
     return Decimal("0"), fee_default
 
 
@@ -720,7 +843,9 @@ def _apply_securities(
             allocation_events.append(
                 (transaction.date, fund, currency, amount)
             )
-        for leg, fund, quantity, cost in zip(security_legs, funds, quantities, costs):
+        for leg, fund, quantity, cost, fee_part in zip(
+            security_legs, funds, quantities, costs, fee_parts
+        ):
             key = (
                 leg.account,
                 leg.currency,
@@ -731,6 +856,18 @@ def _apply_securities(
             )
             old_quantity, old_cost = holdings.get(key, (Decimal("0"), Decimal("0")))
             holdings[key] = (old_quantity + quantity, old_cost + cost)
+            _record_lot_event(
+                state,
+                transaction,
+                kind="buy",
+                leg=leg,
+                fund=fund,
+                quantity=quantity,
+                cost_unit=leg.cost_number,
+                cost_total=cost,
+                lot_date=leg.cost_date or transaction.date,
+                fee=fee_part,
+            )
         return Decimal("0"), fee_default
 
     if any(leg.number <= 0 for leg in cash_legs):
@@ -769,7 +906,9 @@ def _apply_securities(
             f"收益 {gain}，成交 {total_proceeds}，成本 {total_cost}",
         )
 
-    for leg, fund, quantity, cost in zip(security_legs, funds, quantities, costs):
+    for leg, fund, quantity, cost, proceeds, fee_part in zip(
+        security_legs, funds, quantities, costs, proceeds_parts, fee_parts
+    ):
         key = (
             leg.account,
             leg.currency,
@@ -791,6 +930,21 @@ def _apply_securities(
             holdings.pop(key, None)
         else:
             holdings[key] = (new_quantity, old_cost - cost)
+        _record_lot_event(
+            state,
+            transaction,
+            kind="sell",
+            leg=leg,
+            fund=fund,
+            quantity=-quantity,
+            cost_unit=leg.cost_number,
+            cost_total=cost,
+            lot_date=leg.cost_date or transaction.date,
+            price_unit=price,
+            proceeds=proceeds,
+            fee=fee_part,
+            realized=proceeds - cost,
+        )
 
     inferred: dict[str, Decimal] = defaultdict(Decimal)
     for fund, amount in zip(funds, net_parts):

@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from .model import FlowBookEvent, FlowEvent, Source, TransferMismatch
+from .model import (
+    FlowBookEvent,
+    FlowEvent,
+    SecurityLotEvent,
+    Source,
+    TransferMismatch,
+)
 
 
 @dataclass
@@ -29,6 +35,7 @@ class EngineState:
     flow_events: list[FlowBookEvent]
     holdings: dict[tuple[str, str, str, str, date, Decimal], tuple[Decimal, Decimal]]
     realized: dict[tuple[str, str, str, str], Decimal]
+    security_events: list[SecurityLotEvent]
     conversion_contracts: dict[tuple[str, ...], ConversionContract]
 
 

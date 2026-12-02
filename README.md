@@ -66,10 +66,11 @@ TUI 默认显示总览，按分区切换查看。
 - **证券**：按成本批次持仓、部分卖出、多来源资金、已实现盈亏。
 - **流水账户**：基金等 `kind: flow` 账户按累计申购/赎回记录。
 - **本金保全转换**：可选支持逆回购等“现金 → 资产 → 现金”的自动扣款和到期退回。
-- **待审清单**：文件:行号、问题、证据、怎么改，不显示已通过交易的数字。
-- **流水查询**：按预算科目/账户查区间流水，默认最新在前，可下钻到账本行。
-- **TUI**：只读、热更新，报告和待审之间切换。
-- **JSON 导出**：稳定字段和精度；CSV 导出待完成。
+- **待审清单**：文件:行号、问题、证据、怎么改、改完预期四段式，按根因分组并给出修复计划。
+- **查询**：流水、任意日期快照、跨期累计余额、用途错配、证券成本批次与已实现盈亏。
+- **导出**：文本 / JSON / CSV 三种格式，来自同一份计算；原子写、不覆盖、逐字节稳定。
+- **TUI**：只读、热更新，配置 / 待审 / 报告三种状态；待审按根因筛选、Enter 看完整建议；
+  报告可按周期前后跳转、输入日期直达，支持导出。
 
 ## 快速开始
 
@@ -110,11 +111,18 @@ python3.12 -m venv .venv
 |---|---|
 | `budget-tool report --config ... --month YYYY-MM` | 自然月报告 |
 | `budget-tool report --config ... --cycle YYYY-MM-DD` | 发薪周期报告 |
-| `budget-tool issues --config ... --month YYYY-MM` | 待审清单 |
+| `budget-tool report ... --format text / json / csv [--output PATH]` | 输出或导出报告 |
+| `budget-tool report ... --pending` | 只输出待审清单（含修复建议） |
+| `budget-tool issues --config ... --month YYYY-MM [--group 根因]` | 待审清单，可按根因筛选 |
+| `budget-tool issues ... --format csv --output pending.csv` | 导出待审清单 |
 | `budget-tool query flow --config ... --from ... --to ... --subject 生活费` | 查预算科目流水 |
 | `budget-tool query flow ... --account 'Assets:...'` | 查账户流水，支持 `kind: flow` |
+| `budget-tool query snapshot --config ... --date YYYY-MM-DD` | 查任意日期的预算科目分布 |
+| `budget-tool query balance --config ... --subject 储蓄` | 查预算科目跨期累计余额 |
+| `budget-tool query mismatches --config ... --from ... --to ...` | 查用途不一致的资产转移 |
+| `budget-tool query securities --config ... --symbol SEC_159915` | 查证券成本批次与已实现盈亏 |
 | `budget-tool tui --config ... --month YYYY-MM` | 打开只读 TUI |
-| `budget-tool export --config ... --month YYYY-MM` | 导出 JSON |
+| `budget-tool export --config ... --month YYYY-MM` | 兼容入口，等同 `report --format json` |
 | `budget-tool opening-template --config ...` | 打印期初拆分模板 |
 | `budget-tool compare ...` | 可选：与历史工具的月度 JSON 做回归对比 |
 
@@ -140,6 +148,27 @@ budget-tool query flow \
 查询结果包含期初、逐笔变动、变动后余额、摘要和 `文件:行号` 来源。
 区间内账本待审时，查询会标明“待审诊断”，只用于定位问题，不作为报告数字。
 
+### 导出
+
+```bash
+# 文本报告
+budget-tool report --config config.yml --month 2026-07 --format text
+
+# JSON，供其他程序消费
+budget-tool report --config config.yml --month 2026-07 --format json --output 2026-07.json
+
+# CSV，供表格软件打开
+budget-tool report --config config.yml --month 2026-07 --format csv --output 2026-07.csv
+
+# 待审清单（含修复建议）
+budget-tool report --config config.yml --month 2026-07 --pending --format csv --output pending.csv
+```
+
+写文件规则：目标已存在直接报错、不覆盖；先写同目录临时文件再原子替换，失败不留半截文件；
+UTF-8；同一输入两次导出逐字节一致。金额导出保留完整精度，不做四舍五入。
+
+退出码：`0` 成功/已认证，`1` 待审，`2` 输入或配置错误，`3` 导出写文件失败。
+
 ## TUI
 
 ```bash
@@ -151,15 +180,21 @@ budget-tool tui --config real/config.yml --month 2026-07
 | 按键 | 作用 |
 |---|---|
 | `←` / `→` | 切换报告分区 |
-| `[` / `]` | 切换月份 |
-| `↑` / `↓` | 滚动当前界面 |
+| `[` / `]` | 上一 / 下一周期（自然月或发薪周期） |
+| `g` | 输入日期或月份直达（`YYYY-MM` / `YYYY-MM-DD`） |
+| `↑` / `↓` | 待审页选择条目；报告页滚动 |
+| `Enter` | 待审页展开 / 收起完整建议 |
+| `t` | 待审页按根因筛选 |
 | `p` | 报告 / 待审 |
+| `s` | 配置状态（只读查看生效配置） |
+| `e` | 导出当前报告或待审清单 |
 | `f` | 输入预算科目查当前周期流水 |
 | `c` | 自然月 / 工资周期 |
 | `r` | 重算 |
 | `q` | 退出 |
 
 TUI 每秒检查配置、预算和 `.bean` 文件的 mtime；保存后自动重算。
+工资周期模式下周期未结束会显示“未结束”，不会把月底当作周期终点。
 
 ## 配置
 
@@ -216,11 +251,17 @@ src/budget_tool/
 ├── allocation.py       # 限额、最多可花、增值目标
 ├── diagnostics.py      # 待审明细、期初/账户检查
 ├── report.py           # 文本报告和分区
-├── audit.py            # 待审文本
-├── query.py            # 流水查询
-├── export.py           # JSON 导出
+├── audit.py            # 待审四段式、根因分组、排序（CLI/TUI/导出共用）
+├── query/              # 查询包：flow / snapshot / balance / mismatches / securities
+│   ├── common.py       # 截止日计算与待审闸门
+│   ├── flow.py         # 预算科目/账户流水
+│   ├── snapshot.py     # 任意日期分布
+│   ├── balance.py      # 跨期累计余额
+│   ├── mismatches.py   # 用途不一致的资产转移
+│   └── securities.py   # 证券成本批次与已实现盈亏
+├── export.py           # 文本/JSON/CSV 导出、原子写
 ├── compare.py          # 历史 JSON 对比
-├── tui.py              # 只读终端界面
+├── tui.py              # 只读终端界面：配置/待审/报告
 ├── ledger.py           # 官方 Beancount 解析适配
 ├── config.py           # config.yml
 ├── plan.py             # budget.yml
@@ -239,7 +280,7 @@ src/budget_tool/
 .venv/bin/pytest -q
 ```
 
-测试覆盖标签、期初、工资、消费、退款、负债、流水账户、证券、外币、查询和 TUI 分区。
+测试覆盖标签、期初、工资、消费、退款、负债、流水账户、证券、外币、查询、导出和 TUI；共 139 个用例。
 
 也可以构建独立可执行文件：
 
@@ -268,9 +309,10 @@ Windows 版本解压后运行整个文件夹，不要只拿走 `budget-tool.exe`
 ## 当前状态
 
 - 新工具已独立完成 2023-08 到 2026-07 的月度认证；
-- 2026-08 到 2026-09 的标签仍在补；
+- 2026-08 到 2026-09 的标签仍在补（待审清单已能按根因分组并给出修复建议）；
+- 查询（快照/余额/错配/证券批次）、文本/JSON/CSV 导出、TUI 三状态与周期跳转已完成；
 - 历史对比工具只作为回归参考，不再是认证门槛；
-- 后续重点：查询/导出补全、TUI 分区列表、性能基准。
+- 后续重点：报告警告的四段式建议、超支划转方案、TUI 分区列表与性能基准。
 
 ## 不做的事
 
