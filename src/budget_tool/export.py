@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import report
+from .warnings import build_advice
 from .model import Analysis, Issue, Slice
 
 _TOOL = "beancount-budget"
@@ -533,6 +534,10 @@ def report_document(analysis: Analysis) -> dict:
             "expense_category": config.expense_category,
             "income_category": config.income_category,
         },
+        "warnings": [
+            {"kind": item.kind, "title": item.title, "lines": list(item.lines)}
+            for item in build_advice(analysis)
+        ],
         "issues": [
             {"code": issue.code, **_issue_fields(issue)}
             for issue in _ordered_issues(analysis)
@@ -701,6 +706,16 @@ def _report_rows(document: dict) -> list[list[str]]:
                 account=row["account"],
                 currency=row["currency"],
                 balance=row["balance"],
+            )
+        )
+
+    for row in document["warnings"]:
+        rows.append(
+            _csv_row(
+                section="warnings",
+                kind=row["kind"],
+                name=row["title"],
+                detail=" | ".join(row["lines"]),
             )
         )
 

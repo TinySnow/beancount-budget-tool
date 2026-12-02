@@ -177,6 +177,7 @@ REPORT_KEYS = [
     "securities_realized",
     "flow_books",
     "defaults",
+    "warnings",
     "issues",
 ]
 

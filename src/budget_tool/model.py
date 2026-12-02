@@ -302,6 +302,28 @@ class Issue:
 
 
 @dataclass(frozen=True)
+class BalanceWarning:
+    """交易把某个用途余额花成负数时的报告警告。
+
+    记录交易前余额、本次变动和缺口，以及同账户其他用途、其他账户同名
+    用途在交易前的可用余额，供报告给出可执行的划转建议。
+    """
+
+    date: date
+    source: Source | None
+    description: str
+    account: str
+    subject: str
+    currency: str
+    before: Decimal
+    change: Decimal
+    after: Decimal
+    gap: Decimal
+    same_account: tuple[tuple[str, Decimal], ...]
+    other_accounts: tuple[tuple[str, Decimal], ...]
+
+
+@dataclass(frozen=True)
 class Analysis:
     """一次计算的完整结果。
 
@@ -334,3 +356,4 @@ class Analysis:
     debt_repaid: Decimal
     issues: tuple[Issue, ...]
     mode: str = "month"
+    warnings: tuple[BalanceWarning, ...] = ()

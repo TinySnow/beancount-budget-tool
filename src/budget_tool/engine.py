@@ -30,6 +30,7 @@ from .legs import _account_kind, _add, parse_legs as _parse_legs
 from .ledger import Transaction, load_ledger
 from .model import (
     Analysis,
+    BalanceWarning,
     BalanceRow,
     CapInfo,
     DebtRow,
@@ -378,8 +379,9 @@ def compute(
     if opening_issues:
         return _pending(config, plan, start, period_end, as_of, opening_issues, mode)
 
+    balance_records = TraceBalances(trace if trace is not None else [])
     state = EngineState(
-        balances=TraceBalances(trace) if trace is not None else defaultdict(Decimal),
+        balances=balance_records,
         actual=defaultdict(Decimal),
         unbudgeted=defaultdict(Decimal),
         expenses=defaultdict(Decimal),
@@ -402,8 +404,8 @@ def compute(
         _add(balances, account, subject, currency, amount)
     for (account, currency), amount in opening_actual.items():
         actual[(account, currency)] += amount
-    if isinstance(balances, TraceBalances):
-        balances.enabled = True
+    # 只有查询需要逐笔流水；警告快照在任何模式下都启用。
+    balance_records.enabled = trace is not None
 
     # 报告期内按自然月切窗口；工资周期可能跨月。
     month_windows: list[tuple[date, date, date]] = []
@@ -441,6 +443,7 @@ def compute(
     debt_totals = state.debt_totals
     events = state.events
     issues: list[Issue] = []
+    warnings: list[BalanceWarning] = []
 
     cap_start_debs: Decimal | None = None
     if cap is not None and cap.start <= config.cutover:
@@ -453,7 +456,7 @@ def compute(
         if cap is not None and cap_start_debs is None and transaction.date >= cap.start:
             cap_start_debs = _debs_cash(balances, config)
         if isinstance(balances, TraceBalances):
-            balances.set_context(
+            balances.begin_transaction(
                 transaction.date,
                 transaction.source,
                 f"{transaction.payee} {transaction.narration}".strip(),
@@ -487,10 +490,15 @@ def compute(
                     (transaction.date, adjustment.subject, adjustment.currency, adjustment.amount)
                 )
             flow_events.extend(flow.events)
+            if isinstance(balances, TraceBalances):
+                warnings.extend(balances.collect_warnings(transaction))
             continue
         try:
             _apply(transaction, config, state)
         except RuleError as error:
+            if isinstance(balances, TraceBalances):
+                # 失败交易可能只改了一半状态，不生成警告，但结束本次快照。
+                balances.in_transaction = False
             issues.append(
                 _issue(
                     transaction,
@@ -500,6 +508,9 @@ def compute(
             )
             if not collect_all:
                 break
+        else:
+            if isinstance(balances, TraceBalances):
+                warnings.extend(balances.collect_warnings(transaction))
 
     if flow_trace is not None:
         flow_trace.extend(state.flow_events)
@@ -697,4 +708,5 @@ def compute(
         debt_repaid=month_repaid,
         issues=(),
         mode=mode,
+        warnings=tuple(w for w in warnings if start <= w.date <= as_of),
     )

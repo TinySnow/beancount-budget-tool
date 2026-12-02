@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from .audit import pending_text as _audit_pending
 from .model import Analysis
+from .warnings import build_advice, render_warnings
 
 
 def _width(text: str) -> int:
@@ -79,7 +80,19 @@ def _render_report(analysis: Analysis) -> str:
             f"（自然月 {analysis.period_start:%Y-%m-%d} ~ {analysis.period_end:%Y-%m-%d}，"
             f"统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
         )
-    lines = [header, ""]
+    if analysis.cap is None:
+        cap_text = "未开始"
+    elif analysis.cap.end is None:
+        cap_text = f"{analysis.cap.start:%Y-%m-%d} ~ 未结束（统计到 {analysis.as_of:%Y-%m-%d}）"
+    else:
+        cap_text = f"{analysis.cap.start:%Y-%m-%d} ~ {analysis.cap.end:%Y-%m-%d}"
+    lines = [
+        header,
+        f"账本：{config.ledger}",
+        f"限额周期：{cap_text}",
+        "认证状态：已认证",
+        "",
+    ]
 
     currency = config.currency
     purpose_total = sum(
@@ -122,18 +135,8 @@ def _render_report(analysis: Analysis) -> str:
         ),
         Decimal("0"),
     )
-    negative_count = sum(
-        1 for row in analysis.balances if row.amount < 0
-    )
-    limit_warning_count = sum(
-        1
-        for row in analysis.limits
-        if row.overspend or row.cash_shortfall
-    )
-    warning_count = (
-        negative_count
-        + limit_warning_count
-        + len(analysis.transfer_mismatches)
+    warning_count = len(build_advice(analysis)) + len(
+        analysis.transfer_mismatches
     )
     lines.extend(
         [
@@ -563,27 +566,16 @@ def _render_report(analysis: Analysis) -> str:
         lines.append("  期末责任：（无）")
 
     lines.extend(["", "【警告】"])
-    warning_lines: list[str] = []
-    for row in analysis.balances:
-        if row.amount < 0:
-            warning_lines.append(
-                f"负余额：{row.account} / {row.subject} / {row.currency} "
-                f"{_money(row.amount)}"
-            )
-    for row in analysis.limits:
-        if row.overspend:
-            warning_lines.append(f"限额超支：{row.subject} {_money(row.overspend)}")
-        if row.cash_shortfall:
-            warning_lines.append(f"现金缺口：{row.subject} {_money(row.cash_shortfall)}")
-    if analysis.transfer_mismatches:
-        warning_lines.append(
-            f"用途不一致的资产转移：{len(analysis.transfer_mismatches)} 笔，"
-            "见上方明细"
-        )
+    warning_lines = render_warnings(analysis)
     if warning_lines:
-        lines.extend(f"  - {line}" for line in warning_lines)
+        lines.extend(warning_lines)
     else:
         lines.append("  （无）")
+    if analysis.transfer_mismatches:
+        lines.append(
+            f"  另：用途不一致的资产转移 {len(analysis.transfer_mismatches)} 笔，"
+            "见上方明细（这是真实业务变更，不是记账错误）"
+        )
 
     lines.extend(
         [
