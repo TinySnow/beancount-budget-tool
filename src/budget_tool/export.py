@@ -351,6 +351,11 @@ def report_document(analysis: Analysis) -> dict:
     currency = config.currency
     events = _period_events(analysis)
     cap = analysis.cap
+    totals = report.overview_totals(analysis)
+    purposes: dict[str, Decimal] = defaultdict(Decimal)
+    for row in analysis.balances:
+        if row.currency == currency:
+            purposes[row.subject] += row.amount
 
     return {
         "tool": _TOOL,
@@ -359,6 +364,25 @@ def report_document(analysis: Analysis) -> dict:
         "period": _period(analysis),
         "currency": currency,
         "status": analysis.status,
+        "totals": {
+            "currency": currency,
+            # 与文本报告「总览」逐字一致；手机端不再自己汇总。
+            "purpose_balance": _amount(totals.purpose),
+            "unbudgeted_balance": _amount(totals.unbudgeted),
+            "debt_balance": _amount(totals.debt),
+            "securities_cost": _amount(totals.securities_cost),
+            "flow_book": _amount(totals.flow_book),
+            "warning_count": totals.warning_count,
+            "purposes": [
+                {
+                    "subject": subject,
+                    "currency": currency,
+                    "balance": _amount(amount),
+                }
+                for subject, amount in sorted(purposes.items())
+                if amount != 0
+            ],
+        },
         "cycle": {
             "mode": config.cycle_mode,
             "cap_start": cap.start.isoformat() if cap is not None else None,

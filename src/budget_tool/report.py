@@ -2,6 +2,7 @@
 
 import unicodedata
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal
 
 from .audit import pending_text as _audit_pending
@@ -94,50 +95,16 @@ def _render_report(analysis: Analysis) -> str:
         "",
     ]
 
-    currency = config.currency
-    purpose_total = sum(
-        (row.amount for row in analysis.balances if row.currency == currency),
-        Decimal("0"),
-    )
-    unbudgeted_total = sum(
-        (row.amount for row in analysis.unbudgeted if row.currency == currency),
-        Decimal("0"),
-    )
-    debt_total = sum(
-        (row.amount for row in analysis.debts if row.currency == currency),
-        Decimal("0"),
-    )
-    security_total = sum(
-        (row.cost for row in analysis.securities if row.currency == currency),
-        Decimal("0"),
-    )
-    flow_total = sum(
-        (row.amount for row in analysis.flow_books if row.currency == currency),
-        Decimal("0"),
-    )
-    income_total = sum(
-        (
-            event.amount
-            for event in analysis.events
-            if event.kind == "income"
-            and event.currency == currency
-            and analysis.period_start <= event.date <= analysis.as_of
-        ),
-        Decimal("0"),
-    )
-    expense_total = sum(
-        (
-            event.amount
-            for event in analysis.events
-            if event.kind == "expense"
-            and event.currency == currency
-            and analysis.period_start <= event.date <= analysis.as_of
-        ),
-        Decimal("0"),
-    )
-    warning_count = len(build_advice(analysis)) + len(
-        analysis.transfer_mismatches
-    )
+    totals = overview_totals(analysis)
+    currency = totals.currency
+    purpose_total = totals.purpose
+    unbudgeted_total = totals.unbudgeted
+    debt_total = totals.debt
+    security_total = totals.securities_cost
+    flow_total = totals.flow_book
+    income_total = totals.income
+    expense_total = totals.expense
+    warning_count = totals.warning_count
     lines.extend(
         [
             "【总览】",
@@ -642,6 +609,58 @@ def _render_report(analysis: Analysis) -> str:
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+
+@dataclass(frozen=True)
+class OverviewTotals:
+    """总览的合计数字；文本报告和 JSON 导出共用这一份计算。"""
+
+    currency: str
+    purpose: Decimal
+    unbudgeted: Decimal
+    debt: Decimal
+    securities_cost: Decimal
+    flow_book: Decimal
+    income: Decimal
+    expense: Decimal
+    warning_count: int
+
+
+def overview_totals(analysis: Analysis) -> OverviewTotals:
+    """从 `Analysis` 汇总总览数字，不重新遍历账本。"""
+
+    currency = analysis.config.currency
+
+    def total(rows, attribute: str) -> Decimal:
+        return sum(
+            (getattr(row, attribute) for row in rows if row.currency == currency),
+            Decimal("0"),
+        )
+
+    def event_total(kind: str) -> Decimal:
+        return sum(
+            (
+                event.amount
+                for event in analysis.events
+                if event.kind == kind
+                and event.currency == currency
+                and analysis.period_start <= event.date <= analysis.as_of
+            ),
+            Decimal("0"),
+        )
+
+    return OverviewTotals(
+        currency=currency,
+        purpose=total(analysis.balances, "amount"),
+        unbudgeted=total(analysis.unbudgeted, "amount"),
+        debt=total(analysis.debts, "amount"),
+        securities_cost=total(analysis.securities, "cost"),
+        flow_book=total(analysis.flow_books, "amount"),
+        income=event_total("income"),
+        expense=event_total("expense"),
+        warning_count=len(build_advice(analysis)) + len(analysis.transfer_mismatches),
+    )
 
 
 def render(analysis: Analysis) -> str:

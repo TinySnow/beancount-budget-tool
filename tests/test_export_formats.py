@@ -163,6 +163,7 @@ REPORT_KEYS = [
     "period",
     "currency",
     "status",
+    "totals",
     "cycle",
     "overview",
     "limits",
@@ -621,3 +622,27 @@ def test_export_text_writes_file_when_path_given(tmp_path: Path) -> None:
     csv_text = export_text(pending, "issues", "csv", path=pending_path)
     assert pending_path.read_text(encoding="utf-8") == csv_text
     assert pending.status == "pending"
+
+def test_report_document_totals_match_the_text_report(tmp_path: Path) -> None:
+    """总览数字只有一份来源：JSON 的 totals 与文本报告逐字一致。"""
+
+    analysis = _certified(tmp_path)
+    document = report_document(analysis)
+    totals = document["totals"]
+
+    assert totals["currency"] == "CNY"
+    # 期初 1500 + 工资 1234.56789 + 借入 50 - 午饭 30.123456789；划转不改变合计。
+    assert totals["purpose_balance"] == "2754.444433211"
+    assert totals["unbudgeted_balance"] == "0"
+    assert totals["debt_balance"] == "50"
+    assert totals["securities_cost"] == "0"
+    assert totals["flow_book"] == "0"
+    assert totals["purposes"] == [
+        {"subject": "储蓄", "currency": "CNY", "balance": "600"},
+        {"subject": "生活费", "currency": "CNY", "balance": "869.876543211"},
+        {"subject": "自由资金", "currency": "CNY", "balance": "1284.56789"},
+    ]
+
+    text = render(analysis)
+    assert "用途余额合计（CNY）：2754.444433211" in text
+    assert totals["warning_count"] == int(text.split("警告：")[1].split(" 项")[0])
