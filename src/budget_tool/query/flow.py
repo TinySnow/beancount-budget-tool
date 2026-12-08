@@ -17,6 +17,12 @@ from ..state import BalanceTrace
 
 @dataclass(frozen=True)
 class QueryFlowRow:
+    """一笔余额变动或流水账户账面变动。
+
+    `kind` 为 `balance` 时 `balance` 是现金余额；为 `flow_book` 时是
+    该流水账户的累计申购/赎回账面，允许为负，不是现金。
+    """
+
     date: date
     account: str
     subject: str
@@ -25,6 +31,7 @@ class QueryFlowRow:
     balance: Decimal
     description: str
     source: str
+    kind: str = "balance"
 
 
 @dataclass(frozen=True)
@@ -132,6 +139,7 @@ def query_flow(
             order,
         )
 
+    # 余额账户：现金腿的逐笔变动。
     opening: dict[tuple[str, str, str], Decimal] = {}
 
     def add_opening(key: tuple[str, str, str], amount: Decimal) -> None:
@@ -151,6 +159,21 @@ def query_flow(
                 (item.account, item.subject, item.currency), item.amount
             )
 
+    # 流水账户：累计申购/赎回的账面，和现金余额并列展示。
+    # 基金买入时，现金腿会出现在余额账户；如果只查用途，买入目标（基金账户）
+    # 原本会“断”在扣钱这一步，所以这里把 flow 事件也当作流水的一侧列出。
+    flow_opening: dict[tuple[str, str, str], Decimal] = {}
+    for event in flow_trace:
+        if event.date >= start:
+            continue
+        if not _matches(
+            event.account, event.subject, event.currency, account, subject, currency
+        ):
+            continue
+        key = (event.account, event.subject, event.currency)
+        signed = event.amount if event.kind == "purchase" else -event.amount
+        flow_opening[key] = flow_opening.get(key, Decimal("0")) + signed
+
     opening_rows = tuple(
         QueryFlowRow(
             date=start,
@@ -159,11 +182,13 @@ def query_flow(
             currency=cur,
             amount=Decimal("0"),
             balance=amount,
-            description="期初",
+            description="期初（流水账面）" if kind == "flow_book" else "期初",
             source="—",
+            kind=kind,
         )
-        for (acct, subj, cur), amount in sorted(opening.items())
-        if amount != 0
+        for (acct, subj, cur), amount, kind in _merged_opening(
+            opening, flow_opening
+        )
     )
     balances: dict[tuple[str, str, str], Decimal] = dict(opening)
     changes: list[QueryFlowRow] = []
@@ -188,21 +213,70 @@ def query_flow(
                 source=str(item.source) if item.source is not None else "—",
             )
         )
-    if order == "desc":
-        changes.reverse()
-    closing = tuple(
-        QueryFlowRow(
-            date=query_end,
-            account=acct,
-            subject=subj,
-            currency=cur,
-            amount=Decimal("0"),
-            balance=amount,
-            description="期末",
-            source="—",
+
+    flow_balances: dict[tuple[str, str, str], Decimal] = dict(flow_opening)
+    flow_changes: list[QueryFlowRow] = []
+    for event in flow_trace:
+        if event.date < start or event.date > query_end:
+            continue
+        if not _matches(
+            event.account, event.subject, event.currency, account, subject, currency
+        ):
+            continue
+        key = (event.account, event.subject, event.currency)
+        signed = event.amount if event.kind == "purchase" else -event.amount
+        flow_balances[key] = flow_balances.get(key, Decimal("0")) + signed
+        label = "申购" if event.kind == "purchase" else "赎回"
+        description = f"{label} {event.description}".strip()
+        flow_changes.append(
+            QueryFlowRow(
+                date=event.date,
+                account=event.account,
+                subject=event.subject,
+                currency=event.currency,
+                amount=signed,
+                balance=flow_balances[key],
+                description=description,
+                source=str(event.source) if event.source is not None else "—",
+                kind="flow_book",
+            )
         )
-        for (acct, subj, cur), amount in sorted(balances.items())
-    )
+
+    # 同一天里现金腿在前、流水账面在后；跨日期按日期排序。
+    combined = changes + flow_changes
+    combined.sort(key=lambda row: row.date)
+    if order == "desc":
+        combined.reverse()
+    closing_rows: list[QueryFlowRow] = []
+    for (acct, subj, cur), amount in sorted(balances.items()):
+        closing_rows.append(
+            QueryFlowRow(
+                date=query_end,
+                account=acct,
+                subject=subj,
+                currency=cur,
+                amount=Decimal("0"),
+                balance=amount,
+                description="期末",
+                source="—",
+            )
+        )
+    for (acct, subj, cur), amount in sorted(flow_balances.items()):
+        if amount == 0:
+            continue
+        closing_rows.append(
+            QueryFlowRow(
+                date=query_end,
+                account=acct,
+                subject=subj,
+                currency=cur,
+                amount=Decimal("0"),
+                balance=amount,
+                description="期末（流水账面）",
+                source="—",
+                kind="flow_book",
+            )
+        )
     return QueryFlowResult(
         from_month=from_month,
         to_month=to_month,
@@ -213,11 +287,28 @@ def query_flow(
         currency=currency,
         order=order,
         opening=opening_rows,
-        changes=tuple(changes),
-        closing=closing,
+        changes=tuple(combined),
+        closing=tuple(closing_rows),
         ledger_source=None,
         analysis=analysis,
     )
+
+
+def _merged_opening(
+    opening: dict[tuple[str, str, str], Decimal],
+    flow_opening: dict[tuple[str, str, str], Decimal],
+) -> list[tuple[tuple[str, str, str], Decimal, str]]:
+    """合并余额账户期初和流水账户期初账面，过滤零值并按账户排序。"""
+
+    rows: list[tuple[tuple[str, str, str], Decimal, str]] = []
+    for key, amount in opening.items():
+        if amount != 0:
+            rows.append((key, amount, "balance"))
+    for key, amount in flow_opening.items():
+        if amount != 0:
+            rows.append((key, amount, "flow_book"))
+    rows.sort(key=lambda item: (item[0], item[2]))
+    return rows
 
 
 def _query_flow_book(
@@ -270,6 +361,7 @@ def _query_flow_book(
                 balance=balances[key],
                 description=event.description,
                 source=str(event.source) if event.source is not None else "—",
+                kind="flow_book",
             )
         )
     opening_rows = tuple(
@@ -280,8 +372,9 @@ def _query_flow_book(
             currency=cur,
             amount=Decimal("0"),
             balance=amount,
-            description="期初",
+            description="期初（流水账面）",
             source="—",
+            kind="flow_book",
         )
         for (acct, subj, cur), amount in sorted(opening.items())
         if amount != 0
@@ -296,8 +389,9 @@ def _query_flow_book(
             currency=cur,
             amount=Decimal("0"),
             balance=amount,
-            description="期末",
+            description="期末（流水账面）",
             source="—",
+            kind="flow_book",
         )
         for (acct, subj, cur), amount in sorted(balances.items())
         if amount != 0
@@ -334,12 +428,23 @@ def render_flow_text(result: QueryFlowResult, *, diagnostic: bool = False) -> st
             "不能作为月报结论。"
         )
     lines.append("")
+    def _account(row: QueryFlowRow) -> str:
+        # 流水账户的余额是累计申购/赎回账面，不是现金，必须标出来。
+        if row.kind == "flow_book":
+            return f"{row.account}（流水账面）"
+        return row.account
+
+    def _balance(row: QueryFlowRow) -> str:
+        if row.kind == "flow_book":
+            return f"{_money(row.balance)}（流水账面）"
+        return _money(row.balance)
+
     if result.opening:
         lines.append("【期初】")
         for row in result.opening:
             lines.append(
-                f"  {row.account} / {row.subject} / {row.currency}  "
-                f"{_money(row.balance)}"
+                f"  {_account(row)} / {row.subject} / {row.currency}  "
+                f"{_balance(row)}"
             )
     else:
         lines.append("【期初】")
@@ -349,9 +454,9 @@ def render_flow_text(result: QueryFlowResult, *, diagnostic: bool = False) -> st
         lines.append("  日期        账户  用途  摘要  变动  变动后余额  来源")
         for row in result.changes:
             lines.append(
-                f"  {row.date:%Y-%m-%d}  {row.account}  {row.subject}  "
+                f"  {row.date:%Y-%m-%d}  {_account(row)}  {row.subject}  "
                 f"{row.description}  {_money(row.amount)}  "
-                f"{_money(row.balance)}  {row.source}"
+                f"{_balance(row)}  {row.source}"
             )
     else:
         lines.append("  （无）")
@@ -359,11 +464,39 @@ def render_flow_text(result: QueryFlowResult, *, diagnostic: bool = False) -> st
     if result.closing:
         for row in result.closing:
             lines.append(
-                f"  {row.account} / {row.subject} / {row.currency}  "
-                f"{_money(row.balance)}"
+                f"  {_account(row)} / {row.subject} / {row.currency}  "
+                f"{_balance(row)}"
             )
     else:
         lines.append("  （无）")
+    if any(
+        row.kind == "flow_book"
+        for row in (*result.opening, *result.changes, *result.closing)
+    ):
+        purchases = sum(
+            (
+                row.amount
+                for row in result.changes
+                if row.kind == "flow_book" and row.amount > 0
+            ),
+            Decimal("0"),
+        )
+        redemptions = -sum(
+            (
+                row.amount
+                for row in result.changes
+                if row.kind == "flow_book" and row.amount < 0
+            ),
+            Decimal("0"),
+        )
+        lines.extend(
+            [
+                "",
+                f"流水账户合计：申购 {_money(purchases)}，赎回 {_money(redemptions)}",
+                "注：标注「流水账面」的行是流水账户的累计申购/赎回金额，不是现金；",
+                "    它与余额账户并列，用来回答“这笔钱买到哪个基金/产品去了”。",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -379,6 +512,7 @@ def result_to_dict(result: QueryFlowResult) -> dict:
                 "balance": format(row.balance, "f"),
                 "description": row.description,
                 "source": row.source,
+                "kind": row.kind,
             }
             for row in values
         ]

@@ -7,9 +7,11 @@ from pathlib import Path
 from budget_tool.model import Analysis
 from budget_tool.query import (
     query_balance,
+    query_flow,
     query_mismatches,
     query_securities,
     query_snapshot,
+    result_to_dict,
 )
 
 BASE_LEDGER = """\
@@ -303,3 +305,128 @@ def test_securities_query_symbol_filter_and_pending(tmp_path: Path) -> None:
     )
     assert isinstance(pending, Analysis)
     assert pending.status == "pending"
+
+
+FLOW_LEDGER = """\
+option "operating_currency" "CNY"
+2026-01-01 open Assets:Bank CNY
+2026-01-01 open Assets:Wallet CNY
+2026-01-01 open Assets:Fund:One CNY
+2026-01-01 open Equity:Init CNY
+
+2026-02-28 * "期初"
+  Assets:Bank 1000 CNY
+  Assets:Wallet 500 CNY
+  Equity:Init -1500 CNY
+
+2026-03-10 * "银行" "转入余额宝"
+  Assets:Bank -200 CNY
+    fund: "投资"
+  Assets:Wallet 200 CNY
+    fund: "投资"
+
+2026-03-11 * "蚂蚁财富" "买入基金"
+  Assets:Fund:One 100 CNY
+    fund: "投资"
+  Assets:Wallet -100 CNY
+    fund: "投资"
+"""
+
+FLOW_CONFIG = """\
+ledger:
+  path: main.bean
+  cutover: '2026-03-01'
+  accounts:
+    Assets:Fund:One:
+      kind: flow
+      fund: 投资
+  opening:
+    Assets:Bank:
+      CNY:
+        投资: '1000'
+    Assets:Wallet:
+      CNY:
+        投资: '500'
+budgets: budget.yml
+
+defaults:
+  income_purpose: 自由资金
+  expense_purpose: 生活费
+  expense_category: 生活开销
+  income_category: 自由资金
+
+cycle:
+  mode: month
+
+report:
+  currency: CNY
+"""
+
+
+def _write_flow_case(tmp_path: Path) -> Path:
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(FLOW_LEDGER), encoding="utf-8"
+    )
+    (tmp_path / "config.yml").write_text(FLOW_CONFIG, encoding="utf-8")
+    (tmp_path / "budget.yml").write_text(
+        "periods:\n  '2026-03': {}\n", encoding="utf-8"
+    )
+    return tmp_path / "config.yml"
+
+
+def test_subject_flow_query_shows_flow_book_destination(tmp_path: Path) -> None:
+    config = _write_flow_case(tmp_path)
+
+    result = query_flow(config, "2026-03", "2026-03", subject="投资")
+
+    assert not isinstance(result, Analysis)
+    flow_rows = [row for row in result.changes if row.kind == "flow_book"]
+    assert len(flow_rows) == 1
+    row = flow_rows[0]
+    assert row.account == "Assets:Fund:One"
+    assert row.amount == Decimal("100")
+    assert row.description.startswith("申购")
+    # 现金腿也要在：余额宝扣 100。
+    cash_rows = [
+        item
+        for item in result.changes
+        if item.account == "Assets:Wallet" and item.amount == Decimal("-100")
+    ]
+    assert cash_rows
+    # 期末包含流水账户账面。
+    closing = {item.account: item for item in result.closing}
+    assert closing["Assets:Fund:One"].kind == "flow_book"
+    assert closing["Assets:Fund:One"].balance == Decimal("100")
+
+    payload = result_to_dict(result)
+    assert any(item["kind"] == "flow_book" for item in payload["changes"])
+
+
+def test_snapshot_includes_flow_book_rows(tmp_path: Path) -> None:
+    config = _write_flow_case(tmp_path)
+
+    result = query_snapshot(config, "2026-03-31")
+
+    assert not isinstance(result, Analysis)
+    by_account = {row.account: row for row in result.rows}
+    assert by_account["Assets:Fund:One"].kind == "flow"
+    assert by_account["Assets:Fund:One"].amount == Decimal("100")
+    assert by_account["Assets:Fund:One"].payable is False
+    subject = {row.subject: row for row in result.subjects}["投资"]
+    assert subject.payable == Decimal("1400")
+    assert subject.non_payable == Decimal("100")
+
+
+def test_balance_includes_flow_books(tmp_path: Path) -> None:
+    config = _write_flow_case(tmp_path)
+
+    result = query_balance(config, "投资", from_text="2026-03", to_text="2026-03")
+
+    assert not isinstance(result, Analysis)
+    assert result.includes_flow_books is True
+    totals = {row.currency: row for row in result.totals}
+    assert totals["CNY"].opening == Decimal("1500")
+    assert totals["CNY"].closing == Decimal("1500")
+    fund = next(row for row in result.accounts if row.account == "Assets:Fund:One")
+    assert fund.kind == "flow_book"
+    assert fund.amount == Decimal("100")

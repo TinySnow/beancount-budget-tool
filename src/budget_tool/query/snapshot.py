@@ -94,6 +94,23 @@ def query_snapshot(
                 kind=kind,
             )
         )
+    # 流水账户的累计申赎账面也要算进预算科目分布，否则用户会以为
+    # 基金账户里的钱“消失了”。它不是现金，统一标成不可支付。
+    for row in analysis.flow_books:
+        if account is not None and row.account != account:
+            continue
+        if currency is not None and row.currency != currency:
+            continue
+        rows.append(
+            SnapshotRow(
+                account=row.account,
+                subject=row.subject,
+                currency=row.currency,
+                amount=row.amount,
+                payable=False,
+                kind="flow",
+            )
+        )
 
     totals: dict[tuple[str, str], list[Decimal]] = {}
     for row in rows:
@@ -168,6 +185,14 @@ def render_snapshot_text(result: SnapshotResult) -> str:
                 lines.append("  " + "  ".join(cells))
     else:
         lines.append("  （无余额）")
+
+    lines.extend(
+        [
+            "",
+            "  注：`kind: flow` 的流水账户按累计申购/赎回账面列示，不是现金，"
+            "不可用于支付。",
+        ]
+    )
 
     lines.extend(["", "【按账户明细】"])
     if result.rows:

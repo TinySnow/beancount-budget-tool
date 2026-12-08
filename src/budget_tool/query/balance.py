@@ -32,11 +32,15 @@ class BalanceMonthRow:
 
 @dataclass(frozen=True)
 class BalanceAccountRow:
-    """期末时某账户承担的该预算科目余额。"""
+    """期末时某账户承担的该预算科目余额。
+
+    `kind` 为 `flow_book` 时表示流水账户的累计申赎账面，不是现金。
+    """
 
     account: str
     currency: str
     amount: Decimal
+    kind: str = "balance"
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,7 @@ class BalanceResult:
     totals: tuple[BalanceTotalRow, ...]
     months: tuple[BalanceMonthRow, ...]
     accounts: tuple[BalanceAccountRow, ...]
+    includes_flow_books: bool = False
 
 
 def query_balance(
@@ -142,9 +147,14 @@ def query_balance(
             account=row.account,
             currency=row.currency,
             amount=row.balance,
+            kind=row.kind,
         )
         for row in result.closing
         if row.balance != 0
+    )
+    includes_flow_books = any(
+        row.kind == "flow_book"
+        for row in (*result.opening, *result.changes, *result.closing)
     )
     return BalanceResult(
         subject=subject,
@@ -153,6 +163,7 @@ def query_balance(
         totals=totals,
         months=tuple(months),
         accounts=accounts,
+        includes_flow_books=includes_flow_books,
     )
 
 
@@ -190,11 +201,23 @@ def render_balance_text(result: BalanceResult) -> str:
     else:
         lines.append("  （区间内没有变动）")
 
+    if result.includes_flow_books:
+        lines.extend(
+            [
+                "",
+                "注：本结果含流水账户的累计申购/赎回账面（不可支付），",
+                "    与报告【用途汇总】的“其他”一致。",
+            ]
+        )
+
     lines.extend(["", "【按账户分布（期末）】"])
     if result.accounts:
         lines.append("  账户  币种  余额")
         for row in result.accounts:
-            lines.append(f"  {row.account}  {row.currency}  {_money(row.amount)}")
+            suffix = "（流水账面）" if row.kind == "flow_book" else ""
+            lines.append(
+                f"  {row.account}{suffix}  {row.currency}  {_money(row.amount)}"
+            )
     else:
         lines.append("  （无）")
     return "\n".join(lines) + "\n"
@@ -230,9 +253,11 @@ def balance_to_dict(result: BalanceResult) -> dict:
                 "account": row.account,
                 "currency": row.currency,
                 "balance": _money(row.amount),
+                "kind": row.kind,
             }
             for row in result.accounts
         ],
+        "includes_flow_books": result.includes_flow_books,
     }
 
 
