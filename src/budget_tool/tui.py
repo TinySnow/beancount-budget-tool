@@ -266,6 +266,56 @@ def pending_page_text(
     return "\n".join(lines)
 
 
+#: 按键在帮助页里的显示名；其余按键直接显示 Binding.key。
+_KEY_DISPLAY = {
+    "left": "←",
+    "right": "→",
+    "up": "↑",
+    "down": "↓",
+    "escape": "Esc",
+    "enter": "Enter",
+}
+
+
+def _binding_display(binding) -> str:
+    """返回一个按键在界面上的显示写法。"""
+
+    if getattr(binding, "key_display", None):
+        return str(binding.key_display)
+    return _KEY_DISPLAY.get(binding.key, binding.key)
+
+
+def render_help_text(bindings, context: str) -> str:
+    """生成完整按键帮助页。
+
+    直接遍历 `App.BINDINGS`，保证新增按键时帮助页不会漏项；每个按键都必须
+    有描述（测试会检查）。
+    """
+
+    width = max(
+        (len(_binding_display(binding)) for binding in bindings), default=4
+    )
+    lines = [
+        "按键帮助（只读界面，不会修改账本）",
+        "",
+        f"当前：{context}",
+        "输入框：回车确认，Esc 取消",
+        "",
+        "按键    作用",
+    ]
+    for binding in bindings:
+        key = _binding_display(binding)
+        lines.append(f"  {key:<{width}}  {binding.description}")
+    lines.extend(
+        [
+            "",
+            "说明：底部提示栏会按当前界面显示最常用的几个键；",
+            "      本页列出全部按键，Esc 或 h 返回。",
+        ]
+    )
+    return chr(10).join(lines)
+
+
 class BudgetTui(App):
     """只读终端界面；不编辑账本，除显式导出外不写文件。"""
 
@@ -283,6 +333,15 @@ class BudgetTui(App):
     #body.view-pending { color: $warning; }
     #body.view-config { color: $accent; }
     #body.view-muted { color: $text-muted; }
+    #body.view-help { color: $text; }
+    #hints {
+        /* 提示栏按内容自动换行，窄终端也能看全，最多占 3 行。 */
+        height: auto;
+        max-height: 3;
+        padding: 0 1;
+        background: $boost;
+        color: $text-muted;
+    }
     #action-input { display: none; }
     """
     BINDINGS = [
@@ -290,19 +349,21 @@ class BudgetTui(App):
         Binding("r", "reload", "重算"),
         Binding("p", "toggle_pending", "待审/报告"),
         Binding("s", "toggle_config", "配置"),
-        Binding("e", "export", "导出", show=False),
-        Binding("g", "goto_date", "跳转日期", show=False),
         Binding("c", "toggle_cycle", "自然月/工资周期"),
-        Binding("t", "filter_group", "筛选根因", show=False),
-        Binding("f", "query_flow", "查流水"),
-        Binding("escape", "close_overlay", "返回", show=False),
-        Binding("enter", "open_detail", "查看建议", show=False),
-        Binding("left", "prev_section", "", show=False),
+        Binding("h", "help", "帮助"),
+        Binding("t", "filter_group", "筛选待审根因", show=False),
+        Binding("f", "query_flow", "查流水", show=False),
+        Binding("o", "toggle_order", "流水正序/倒序", show=False),
+        Binding("e", "export", "导出", show=False),
+        Binding("g", "goto_date", "跳转月份/日期", show=False),
+        Binding("escape", "close_overlay", "返回/取消输入", show=False),
+        Binding("enter", "open_detail", "查看/收起建议", show=False),
+        Binding("left", "prev_section", "上一个报告分区", show=False),
         Binding("right", "next_section", "切换分区", key_display="←/→"),
-        Binding("[", "prev_period", "", show=False),
+        Binding("[", "prev_period", "上一个周期", show=False),
         Binding("]", "next_period", "切换周期", key_display="[/]"),
-        Binding("up", "move_up", "", show=False),
-        Binding("down", "move_down", "", show=False),
+        Binding("up", "move_up", "选择待审条目/向上滚动", show=False),
+        Binding("down", "move_down", "选择待审条目/向下滚动", show=False),
     ]
 
     def __init__(self, config_path: Path, month: str | None = None) -> None:
@@ -329,16 +390,21 @@ class BudgetTui(App):
         self._pending_detail = False
         self._input_mode: str | None = None
         self._show_query = False
+        self._show_help = False
         self._query_text = ""
         self._query_subject = ""
+        self._query_order = "desc"
         self._query_start: date | None = None
         self._query_end: date | None = None
         self._query_return_pending = False
+        self._hints_text = ""
 
     def compose(self) -> ComposeResult:
         yield Header()
         with VerticalScroll(id="main-pane"):
             yield Static("载入中…", id="body", markup=False)
+        # 底部固定提示栏：每个界面都写明当前可用按键，不靠用户猜。
+        yield Static("", id="hints", markup=False)
         yield Input(placeholder="预算科目，例如 生活费；回车查询，Esc 返回", id="action-input")
         yield Footer()
 
@@ -475,12 +541,17 @@ class BudgetTui(App):
         ]
 
     def _update_view(self) -> None:
-        """根据当前状态渲染正文。"""
+        """根据当前状态渲染正文，并更新底部按键提示。"""
 
         body_class = "view-report"
-        if self._show_query:
+        if self._show_help:
+            text = render_help_text(self.BINDINGS, self._context_label())
+            view = "帮助"
+            body_class = "view-help"
+        elif self._show_query:
             text = self._query_text
-            view = f"流水 · {self._query_subject}"
+            order_text = "正序" if self._query_order == "asc" else "倒序"
+            view = f"流水 · {self._query_subject}（{order_text}）"
         elif self._show_config:
             text = self._config_text
             view = "配置"
@@ -492,11 +563,20 @@ class BudgetTui(App):
                 index=self._pending_index,
                 detail=self._pending_detail,
             )
-            view = "待审"
+            items = self._pending_items()
+            if self._pending_detail:
+                view = "待审 · 完整建议"
+            elif items:
+                view = f"待审（{self._pending_index + 1}/{len(items)}）"
+            else:
+                view = "待审"
             body_class = "view-pending"
         elif self._sections:
             section_title, text = self._sections[self._section_index]
-            view = f"报告 · {section_title}"
+            view = (
+                f"报告 · {section_title}"
+                f"（{self._section_index + 1}/{len(self._sections)}）"
+            )
             body_class = _section_class(section_title)
         else:
             text = self._report
@@ -507,12 +587,71 @@ class BudgetTui(App):
         body = self.query_one("#body", Static)
         body.set_classes(body_class)
         body.update(text)
+        # 每个界面都写清可用按键，底部固定显示，不随滚动消失。
+        self._hints_text = self._hints_for_current_view()
+        hints = self.query_one("#hints", Static)
+        hints.update(self._hints_text)
         mode = "工资周期" if self._salary_cycle else "自然月"
         if self._salary_cycle:
             period_text = self._salary_period_text()
         else:
             period_text = self.month
         self.sub_title = f"{period_text} · {mode} · {self._status or '载入中'} · {view}"
+
+    def _context_label(self) -> str:
+        """帮助页顶部的当前状态摘要。"""
+
+        mode = "工资周期" if self._salary_cycle else "自然月"
+        if self._salary_cycle:
+            period_text = self._salary_period_text()
+        else:
+            period_text = self.month
+        if self._show_query:
+            place = f"流水 · {self._query_subject}"
+        elif self._show_pending:
+            place = "待审"
+        elif self._sections:
+            place = f"报告 · {self._sections[self._section_index][0]}"
+        else:
+            place = "报告"
+        return f"{period_text} · {mode} · {self._status or '载入中'} · {place}"
+
+    def _hints_for_current_view(self) -> str:
+        """按当前界面返回一行按键提示。"""
+
+        input_widget = self.query_one("#action-input", Input)
+        if input_widget.display:
+            return f"{input_widget.placeholder}    回车确认 · Esc 取消"
+        if self._show_help:
+            return "Esc 或 h 返回 · q 退出"
+        if self._show_query:
+            order_text = "正序" if self._query_order == "asc" else "倒序"
+            return (
+                f"o 切换正序/倒序（当前 {order_text}） · f 再查一个科目 · "
+                "Esc 返回 · h 全部按键"
+            )
+        if self._show_config:
+            return "s 或 Esc 关闭配置 · p 待审/报告 · f 查流水 · h 全部按键 · q 退出"
+        if self._show_pending and self._analysis is not None:
+            items = self._pending_items()
+            if self._pending_detail:
+                return (
+                    "↑/↓ 切换条目 · Enter 收起完整建议 · Esc 返回 · "
+                    "f 查流水 · h 全部按键"
+                )
+            position = f"（{self._pending_index + 1}/{len(items)}）" if items else ""
+            return (
+                f"↑/↓ 选择{position} · Enter 完整建议 · t 筛选根因 · "
+                "f 查流水 · e 导出待审 · p 报告 · s 配置 · h 全部按键"
+            )
+        total = len(self._sections)
+        position = (
+            f"（{self._section_index + 1}/{total}）" if total else ""
+        )
+        return (
+            f"←/→ 分区{position} · [/] 周期 · g 跳日期 · p 待审 · e 导出 · "
+            "f 查流水 · s 配置 · c 周期模式 · h 全部按键"
+        )
 
     def _salary_period_text(self) -> str:
         """工资周期模式下标题里的周期区间。"""
@@ -535,6 +674,7 @@ class BudgetTui(App):
     # ------------------------------------------------------------ 状态切换
 
     def action_toggle_pending(self) -> None:
+        self._show_help = False
         self._show_config = False
         self._show_query = False
         if self._analysis is not None and self._analysis.status == "pending":
@@ -544,7 +684,14 @@ class BudgetTui(App):
         self._pending_detail = False
         self._update_view()
 
+    def action_help(self) -> None:
+        """打开/关闭完整按键帮助页。"""
+
+        self._show_help = not self._show_help
+        self._update_view()
+
     def action_toggle_config(self) -> None:
+        self._show_help = False
         self._show_config = not self._show_config
         self._show_query = False
         self._update_view()
@@ -556,6 +703,11 @@ class BudgetTui(App):
             self._input_mode = None
             input_widget.value = ""
             self.query_one("#main-pane").focus()
+            self._update_view()
+            return
+        if self._show_help:
+            self._show_help = False
+            self._update_view()
             return
         if self._pending_detail:
             self._pending_detail = False
@@ -569,6 +721,8 @@ class BudgetTui(App):
             self._update_view()
 
     def action_open_detail(self) -> None:
+        if self._show_help:
+            return
         if self._show_pending and self._analysis is not None:
             self._pending_detail = not self._pending_detail
             self._update_view()
@@ -576,11 +730,13 @@ class BudgetTui(App):
     # ------------------------------------------------------------ 分区与周期
 
     def action_next_section(self) -> None:
+        self._show_help = False
         if self._sections and not self._show_pending and not self._show_config:
             self._section_index = (self._section_index + 1) % len(self._sections)
             self._update_view()
 
     def action_prev_section(self) -> None:
+        self._show_help = False
         if self._sections and not self._show_pending and not self._show_config:
             self._section_index = (self._section_index - 1) % len(self._sections)
             self._update_view()
@@ -603,6 +759,7 @@ class BudgetTui(App):
         self.query_one("#main-pane").scroll_down()
 
     def action_filter_group(self) -> None:
+        self._show_help = False
         """在「全部」和各根因组之间循环切换筛选。"""
 
         if self._analysis is None or self._analysis.status != "pending":
@@ -619,6 +776,7 @@ class BudgetTui(App):
         self._update_view()
 
     def action_prev_period(self) -> None:
+        self._show_help = False
         if self._salary_cycle:
             self._jump_cycle(-1)
         else:
@@ -627,6 +785,7 @@ class BudgetTui(App):
             self.refresh_view()
 
     def action_next_period(self) -> None:
+        self._show_help = False
         if self._salary_cycle:
             self._jump_cycle(1)
         else:
@@ -659,12 +818,14 @@ class BudgetTui(App):
         self._set_message("已经到最早/最晚的工资周期")
 
     def action_toggle_cycle(self) -> None:
+        self._show_help = False
         self._salary_cycle = not self._salary_cycle
         if self._salary_cycle:
             self._reference_date = month_last_day(self.month)
         self.refresh_view()
 
     def action_goto_date(self) -> None:
+        self._show_help = False
         self._open_input("date", "输入月份 YYYY-MM 或日期 YYYY-MM-DD，回车跳转")
 
     def action_reload(self) -> None:
@@ -674,6 +835,7 @@ class BudgetTui(App):
     # ------------------------------------------------------------ 导出
 
     def action_export(self) -> None:
+        self._show_help = False
         self._open_input(
             "export", "输入导出路径（.json / .csv，其他按文本），回车导出"
         )
@@ -707,6 +869,7 @@ class BudgetTui(App):
     # ------------------------------------------------------------ 查流水
 
     def action_query_flow(self) -> None:
+        self._show_help = False
         self._query_return_pending = self._show_pending
         self._open_input(
             "flow", "预算科目，例如 生活费；回车查询，Esc 返回"
@@ -719,6 +882,20 @@ class BudgetTui(App):
         widget.value = ""
         widget.display = True
         widget.focus()
+        # 提示栏同步显示“回车确认 / Esc 取消”。
+        self._update_view()
+
+    def action_toggle_order(self) -> None:
+        """在流水结果页切换正序/倒序，并用同一实现重新查询。"""
+
+        self._show_help = False
+        if not self._show_query or not self._query_subject:
+            self._set_message("o 只在查流水结果页可用")
+            return
+        self._query_order = "asc" if self._query_order == "desc" else "desc"
+        self._run_query(self._query_subject)
+        order_text = "正序" if self._query_order == "asc" else "倒序"
+        self._set_message(f"流水已切换为{order_text}")
 
     def _run_query(self, text: str) -> None:
         subject = text.strip()
@@ -733,6 +910,7 @@ class BudgetTui(App):
                 self._query_start.isoformat(),
                 self._query_end.isoformat(),
                 subject=subject,
+                order=self._query_order,
             )
         except InputError as error:
             self._query_text = f"查询失败：{error}"

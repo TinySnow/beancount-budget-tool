@@ -128,6 +128,7 @@ report:
             app._show_pending = True
             app._update_view()
             await pilot.press("f")
+            assert "回车确认" in app._hints_text
             app.query_one("#action-input").value = "生活费"
             await pilot.press("enter")
             await pilot.pause()
@@ -370,5 +371,166 @@ def test_tui_salary_cycle_can_move_both_directions(tmp_path: Path) -> None:
             await pilot.press("[")
             assert app.month == "2026-03"
             assert app._reference_date == date(2026, 3, 7)
+
+    asyncio.run(scenario())
+
+
+def test_help_page_lists_every_binding() -> None:
+    from budget_tool.tui import BudgetTui, _binding_display, render_help_text
+
+    text = render_help_text(BudgetTui.BINDINGS, "2026-10 · 自然月 · 已认证 · 报告")
+    assert "按键帮助" in text
+    for binding in BudgetTui.BINDINGS:
+        assert binding.description.strip(), f"按键 {binding.key} 缺少说明"
+        assert _binding_display(binding) in text
+        assert binding.description in text
+    assert "输入框：回车确认" in text
+
+
+def test_tui_every_screen_has_hints(tmp_path: Path) -> None:
+    import asyncio
+    import textwrap
+
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Bank CNY
+            2026-01-01 open Equity:Init CNY
+            2026-02-28 * "期初"
+              Assets:Bank 1000 CNY
+              Equity:Init -1000 CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        textwrap.dedent(
+            """\
+            ledger:
+              path: main.bean
+              cutover: '2026-03-01'
+              opening:
+                Assets:Bank:
+                  CNY:
+                    生活费: '1000'
+            budgets: budget.yml
+            defaults:
+              expense_category: 生活开销
+            cycle:
+              mode: month
+            report:
+              currency: CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text(
+        "periods:\n  '2026-03': {}\n", encoding="utf-8"
+    )
+
+    async def scenario() -> None:
+        from budget_tool.tui import BudgetTui
+
+        app = BudgetTui(tmp_path / "config.yml", "2026-03")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert "←/→" in app._hints_text
+            assert "h 全部按键" in app._hints_text
+            # 配置页提示怎么退出。
+            await pilot.press("s")
+            assert "关闭配置" in app._hints_text
+            # h 打开帮助，Esc 返回。
+            await pilot.press("h")
+            assert app._show_help
+            assert "按键帮助" in app.query_one("#body").render().plain
+            assert "Esc 或 h 返回" in app._hints_text
+            await pilot.press("escape")
+            assert not app._show_help
+            # 查流水结果页提示正倒序切换键。
+            await pilot.press("f")
+            assert "回车确认" in app._hints_text
+            app.query_one("#action-input").value = "生活费"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app._show_query
+            assert "o 切换正序/倒序" in app._hints_text
+            await pilot.press("o")
+            await pilot.pause()
+            assert app._query_order == "asc"
+            assert "正序" in app.sub_title
+            assert "正序" in app._hints_text
+            await pilot.press("o")
+            assert app._query_order == "desc"
+
+    asyncio.run(scenario())
+
+
+def test_tui_pending_screen_hints_and_detail(tmp_path: Path) -> None:
+    import asyncio
+    import textwrap
+
+    (tmp_path / "main.bean").write_text(
+        textwrap.dedent(
+            """\
+            option "operating_currency" "CNY"
+            2026-01-01 open Assets:Bank CNY
+            2026-01-01 open Expenses:Food CNY
+            2026-01-01 open Equity:Init CNY
+
+            2026-02-28 * "期初"
+              Assets:Bank 1000 CNY
+              Equity:Init -1000 CNY
+
+            2026-03-10 * "午饭"
+              budget: "生活开销"
+              Expenses:Food 10 CNY
+              Assets:Bank -10 CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.yml").write_text(
+        textwrap.dedent(
+            """\
+            ledger:
+              path: main.bean
+              cutover: '2026-03-01'
+              opening:
+                Assets:Bank:
+                  CNY:
+                    生活费: '1000'
+            budgets: budget.yml
+            defaults:
+              expense_purpose: 生活费
+              expense_category: 生活开销
+            cycle:
+              mode: month
+            report:
+              currency: CNY
+            """
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "budget.yml").write_text(
+        "periods:\n  '2026-03': {}\n", encoding="utf-8"
+    )
+
+    async def scenario() -> None:
+        from budget_tool.tui import BudgetTui
+
+        app = BudgetTui(tmp_path / "config.yml", "2026-03")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert app._status == "待审"
+            assert app._show_pending
+            assert "Enter 完整建议" in app._hints_text
+            assert "t 筛选根因" in app._hints_text
+            assert "待审（1/1）" in app.sub_title
+            await pilot.press("enter")
+            assert "Enter 收起完整建议" in app._hints_text
+            assert "待审 · 完整建议" in app.sub_title
+            await pilot.press("enter")
+            assert "Enter 完整建议" in app._hints_text
 
     asyncio.run(scenario())
