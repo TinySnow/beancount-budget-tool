@@ -95,10 +95,12 @@ def test_example_18_card_purchase_and_payment(tmp_path: Path) -> None:
         ("生活开销", Decimal("100"))
     }
     assert analysis.debts == ()
-    assert analysis.debt_borrowed == Decimal("0")
+    # 刷卡消费产生负债，按新口径计入借入；还款计入还债。
+    assert analysis.debt_borrowed == Decimal("100")
     assert analysis.debt_repaid == Decimal("100")
     text = render(analysis)
     assert "【本期负债】" in text
+    assert "借入：100.00" in text
     assert "还债：100.00" in text
 
 

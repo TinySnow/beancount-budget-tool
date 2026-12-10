@@ -1,10 +1,13 @@
-"""按交易形态处理收入、消费、负债、资产转移和换汇。"""
+"""按交易形态处理资产/用途余额、资产转移和换汇。
+
+收入、消费、负债统计不在这里写：统一由 `facts.py` 从分录投影，
+避免每个交易形态各写一遍、漏记副作用。
+"""
 
 from __future__ import annotations
 
 
 from collections import defaultdict
-from datetime import date
 from decimal import Decimal
 
 from .errors import RuleError
@@ -20,7 +23,7 @@ from .legs import (
     _signed,
     _vector,
 )
-from .model import FlowEvent, TransferMismatch
+from .model import TransferMismatch
 from .state import EngineState
 
 
@@ -45,13 +48,10 @@ def _apply_income(
     transaction: Transaction,
     config,
     state: EngineState,
-) -> Decimal:
-    day = transaction.date
-    source = transaction.source
+) -> None:
+    """资产 + 收入：只处理资产腿用途；收入统计交给 facts 投影层。"""
+
     balances = state.balances
-    actual = state.actual
-    unbudgeted = state.unbudgeted
-    events = state.events
     assets = [leg for leg in legs if leg.root == "Assets"]
     incomes = [leg for leg in legs if leg.root == "Income"]
     if not assets or len(incomes) != 1:
@@ -60,40 +60,23 @@ def _apply_income(
             "里程碑 3c 只支持至少一资产、一条收入的交易",
             "把复杂收入拆成一笔资产入账和一笔虚拟划拨",
         )
-    income = incomes[0]
     if sum((leg.number for leg in legs), Decimal("0")) != 0:
         raise RuleError("NOT_BALANCED", "交易金额合计不为零", "检查金额，保持复式记账平衡")
 
     for asset in assets:
         asset_slices = _asset_slices_with_owner(asset, config, balances, "income")
         _apply_asset(asset, asset_slices, state)
-    income_slices = income.explicit or _full(config.income_category, income.number)
-    if not _is_boundary(income_slices):
-        for item in income_slices:
-            amount = item.amount
-            if amount != 0:
-                events.append(
-                    FlowEvent(day, "income", item.name, income.currency, amount, source)
-                )
-    if income.explicit is None:
-        return -sum(_signed(income_slices, income.number))
-    return Decimal("0")
-
 
 def _apply_expense(
     legs: list[Leg],
     transaction: Transaction,
     config,
     state: EngineState,
-) -> Decimal:
+) -> None:
+    """资产 + 消费：只处理资产腿用途；消费/tracking 统计交给 facts 投影层。"""
+
     day = transaction.date
-    source = transaction.source
     balances = state.balances
-    actual = state.actual
-    unbudgeted = state.unbudgeted
-    expenses = state.expenses
-    tracking = state.tracking
-    events = state.events
     allocation_events = state.allocation_events
     assets = [leg for leg in legs if leg.root == "Assets"]
     outgoing = [leg for leg in legs if leg.root == "Expenses"]
@@ -103,7 +86,6 @@ def _apply_expense(
             "里程碑 3c 只支持至少一资产、一条消费的交易",
             "把一笔交易拆成一笔资产支付和一笔消费",
         )
-    expense = outgoing[0]
     if sum((leg.number for leg in legs), Decimal("0")) != 0:
         raise RuleError("NOT_BALANCED", "交易金额合计不为零", "检查金额，保持复式记账平衡")
 
@@ -115,46 +97,16 @@ def _apply_expense(
                 allocation_events.append(
                     (day, item.name, asset.currency, -amount)
                 )
-    expense_slices = expense.explicit or _full(config.expense_category, expense.number)
-
-    if not _is_boundary(expense_slices):
-        for item in expense_slices:
-            amount = item.amount if expense.number >= 0 else -item.amount
-            expenses[(item.name, expense.currency)] += amount
-            if amount != 0:
-                events.append(
-                    FlowEvent(day, "expense", item.name, expense.currency, amount, source)
-                )
-    for name in expense.tracking:
-        tracking[(name, expense.currency)] += expense.number
-        if expense.number != 0:
-            events.append(
-                FlowEvent(day, "tracking", name, expense.currency, expense.number, source)
-            )
-
-    if expense.explicit is None:
-        return sum(_signed(expense_slices, expense.number))
-    return Decimal("0")
-
 
 def _apply_card_purchase(
     legs: list[Leg],
     transaction: Transaction,
     config,
     state: EngineState,
-) -> Decimal:
-    """刷卡消费：消费类别计一次，负债科目记责任；资产腿可选。"""
+) -> None:
+    """消费 + 负债：只处理（可选）资产腿；消费和负债统计交给 facts 投影层。"""
 
-    day = transaction.date
-    source = transaction.source
     balances = state.balances
-    actual = state.actual
-    unbudgeted = state.unbudgeted
-    expenses = state.expenses
-    tracking = state.tracking
-    debts = state.debts
-    events = state.events
-    allocation_events = state.allocation_events
     assets = [leg for leg in legs if leg.root == "Assets"]
     outgoing = [leg for leg in legs if leg.root == "Expenses"]
     liabilities = [leg for leg in legs if leg.root == "Liabilities"]
@@ -173,56 +125,15 @@ def _apply_card_purchase(
         )
         _apply_asset(asset, asset_slices, state)
 
-    default_total = Decimal("0")
-    for expense in outgoing:
-        expense_slices = expense.explicit or _full(
-            config.expense_category, expense.number
-        )
-        if not _is_boundary(expense_slices):
-            for item in expense_slices:
-                amount = item.amount if expense.number >= 0 else -item.amount
-                expenses[(item.name, expense.currency)] += amount
-                if amount != 0:
-                    events.append(
-                        FlowEvent(day, "expense", item.name, expense.currency, amount, source)
-                    )
-        for name in expense.tracking:
-            tracking[(name, expense.currency)] += expense.number
-            if expense.number != 0:
-                events.append(
-                    FlowEvent(day, "tracking", name, expense.currency, expense.number, source)
-                )
-        if expense.explicit is None:
-            default_total += sum(_signed(expense_slices, expense.number))
-
-    for liability in liabilities:
-        if _is_boundary(liability.explicit):
-            continue
-        liability_slices = liability.explicit or _full(
-            config.expense_category, liability.number
-        )
-        for item, amount in zip(liability_slices, _signed(liability_slices, liability.number)):
-            debts[(item.name, liability.currency)] -= amount
-
-    return default_total
-
-
 def _apply_debt(
     legs: list[Leg],
     transaction: Transaction,
     config,
     state: EngineState,
 ) -> None:
-    """资产和负债之间：还债或借入；允许多个资产/负债腿。"""
+    """资产 + 负债：只处理资产腿用途；责任和借入/还债统计交给 facts 投影层。"""
 
-    day = transaction.date
-    source = transaction.source
     balances = state.balances
-    actual = state.actual
-    unbudgeted = state.unbudgeted
-    debts = state.debts
-    debt_totals = state.debt_totals
-    events = state.events
     assets = [leg for leg in legs if leg.root == "Assets"]
     liabilities = [leg for leg in legs if leg.root == "Liabilities"]
     if not assets or not liabilities:
@@ -240,54 +151,15 @@ def _apply_debt(
         )
         _apply_asset(asset, asset_slices, state)
 
-    for liability in liabilities:
-        if _is_boundary(liability.explicit):
-            continue
-        liability_slices = liability.explicit or _full(
-            config.expense_category, liability.number
-        )
-        for item, amount in zip(liability_slices, _signed(liability_slices, liability.number)):
-            delta = -amount
-            current = debts.get((item.name, liability.currency), Decimal("0"))
-            new_balance = current + delta
-            if new_balance < 0:
-                available = [
-                    subject
-                    for (subject, currency), value in debts.items()
-                    if currency == liability.currency and value > 0
-                ]
-                if available:
-                    hint = "、".join(sorted(available))
-                    raise RuleError(
-                        "DEBT_OVERPAID",
-                        f"还款后 `{item.name}` 责任余额会变成 {new_balance}",
-                        f"把这笔还款的 budget 改成原来借款的负债科目（当前有余额：{hint}）",
-                    )
-                # 没有其他未还负债时，负数负债按“溢缴款/预付”如实记录。
-            debts[(item.name, liability.currency)] = new_balance
-            if delta > 0:
-                debt_totals["borrowed"] += delta
-                events.append(
-                    FlowEvent(day, "debt_borrowed", item.name, liability.currency, delta, source)
-                )
-            elif delta < 0:
-                debt_totals["repaid"] += -delta
-                events.append(
-                    FlowEvent(day, "debt_repaid", item.name, liability.currency, -delta, source)
-                )
-
-
 def _apply_income_liability(
     legs: list[Leg],
+    transaction: Transaction,
     config,
     state: EngineState,
-) -> Decimal:
-    balances = state.balances
-    actual = state.actual
-    unbudgeted = state.unbudgeted
-    debts = state.debts
-    """资产 + 收入 + 负债：例如差旅报销里代收代付的部分。"""
+) -> None:
+    """资产 + 收入 + 负债：只处理资产腿；收入和借入统计交给 facts 投影层。"""
 
+    balances = state.balances
     assets = [leg for leg in legs if leg.root == "Assets"]
     incomes = [leg for leg in legs if leg.root == "Income"]
     liabilities = [leg for leg in legs if leg.root == "Liabilities"]
@@ -300,44 +172,9 @@ def _apply_income_liability(
     if sum((leg.number for leg in legs), Decimal("0")) != 0:
         raise RuleError("NOT_BALANCED", "交易金额合计不为零", "检查金额，保持复式记账平衡")
 
-    default_income = Decimal("0")
     for asset in assets:
         asset_slices = _asset_slices_with_owner(asset, config, balances, "income")
         _apply_asset(asset, asset_slices, state)
-
-    for income in incomes:
-        income_slices = income.explicit or _full(config.income_category, income.number)
-        if income.explicit is None:
-            default_income += -sum(_signed(income_slices, income.number))
-
-    for liability in liabilities:
-        if _is_boundary(liability.explicit):
-            continue
-        liability_slices = liability.explicit or _full(
-            config.expense_category, liability.number
-        )
-        for item, amount in zip(liability_slices, _signed(liability_slices, liability.number)):
-            delta = -amount
-            current = debts.get((item.name, liability.currency), Decimal("0"))
-            new_balance = current + delta
-            if new_balance < 0:
-                available = [
-                    subject
-                    for (subject, currency), value in debts.items()
-                    if currency == liability.currency and value > 0
-                ]
-                if available:
-                    hint = "、".join(sorted(available))
-                    raise RuleError(
-                        "DEBT_OVERPAID",
-                        f"还款后 `{item.name}` 责任余额会变成 {new_balance}",
-                        f"把这笔还款的 budget 改成原来借款的负债科目（当前有余额：{hint}）",
-                    )
-                # 没有其他未还负债时，负数负债按“溢缴款/预付”如实记录。
-            debts[(item.name, liability.currency)] = new_balance
-
-    return default_income
-
 
 def _apply_transfer(
     legs: list[Leg],

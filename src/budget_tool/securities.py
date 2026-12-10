@@ -11,7 +11,7 @@ from .diagnostics import _money_text
 from .errors import RuleError
 from .ledger import Transaction
 from .legs import Leg, _account_kind, _add, _full, _signed
-from .model import FlowEvent, SecurityLotEvent
+from .model import SecurityLotEvent
 from .state import ConversionContract, EngineState
 
 
@@ -305,43 +305,10 @@ def _conversion_key(rule, transaction: Transaction) -> tuple[str, ...]:
     )
 
 
-def _record_fees(
-    fee_legs: list[Leg],
-    config,
-    state: EngineState,
-    transaction: Transaction,
-) -> tuple[Decimal, Decimal]:
-    fee_total = sum((fee.number for fee in fee_legs), Decimal("0"))
-    fee_default = Decimal("0")
-    for fee in fee_legs:
-        fee_slices = fee.explicit or _full(config.expense_category, fee.number)
-        for item, amount in zip(fee_slices, _signed(fee_slices, fee.number)):
-            state.expenses[(item.name, fee.currency)] += amount
-            state.events.append(
-                FlowEvent(
-                    transaction.date,
-                    "expense",
-                    item.name,
-                    fee.currency,
-                    amount,
-                    transaction.source,
-                )
-            )
-        for name in fee.tracking:
-            state.tracking[(name, fee.currency)] += fee.number
-            state.events.append(
-                FlowEvent(
-                    transaction.date,
-                    "tracking",
-                    name,
-                    fee.currency,
-                    fee.number,
-                    transaction.source,
-                )
-            )
-        if fee.explicit is None:
-            fee_default += fee.number
-    return fee_total, fee_default
+def _record_fees(fee_legs: list[Leg]) -> Decimal:
+    """手续费合计；消费/tracking 统计由 facts 投影层统一处理。"""
+
+    return sum((fee.number for fee in fee_legs), Decimal("0"))
 
 
 def _add_cash(
@@ -381,7 +348,7 @@ def _apply_conversion(
     principal = sum(
         abs(leg.number) * leg.cost_number for leg in security_legs
     )
-    fee_total, fee_default = _record_fees(fee_legs, config, state, transaction)
+    fee_total = _record_fees(fee_legs)
     cash_rule = config.accounts.get(cash.account)
     if cash_rule is None or not cash_rule.auto_draw:
         raise RuleError(
@@ -495,7 +462,7 @@ def _apply_conversion(
             fee_fund=rule.fee_fund,
             interest_fund=rule.interest_fund,
         )
-        return Decimal("0"), fee_default
+        return Decimal("0"), Decimal("0")
 
     # 到期：按合同还本金，利息单独进 interest_fund。
     contract = state.conversion_contracts.pop(key, None)
@@ -608,20 +575,6 @@ def _apply_conversion(
             state, transaction, cash.account, contract.fee_fund, cash.currency,
             -fee_total,
         )
-    if expected_interest:
-        income_subject = config.income_category
-        if income_legs and income_legs[0].explicit:
-            income_subject = income_legs[0].explicit[0].name
-        state.events.append(
-            FlowEvent(
-                transaction.date,
-                "income",
-                income_subject,
-                cash.currency,
-                expected_interest,
-                transaction.source,
-            )
-        )
     realized_key = (
         primary.account,
         primary.currency,
@@ -651,7 +604,7 @@ def _apply_conversion(
                 description=_event_description(transaction),
             )
         )
-    return Decimal("0"), fee_default
+    return Decimal("0"), Decimal("0")
 
 
 def _apply_securities(
@@ -664,9 +617,6 @@ def _apply_securities(
 
     balances = state.balances
     actual = state.actual
-    expenses = state.expenses
-    tracking = state.tracking
-    events = state.events
     allocation_events = state.allocation_events
     holdings = state.holdings
     realized = state.realized
@@ -777,29 +727,8 @@ def _apply_securities(
             "在证券分录上写 `@ 价格 CNY`",
         )
 
+    # 手续费只用于证券金额校验；消费/tracking 统计由 facts 投影层处理。
     fee_total = sum((fee.number for fee in fee_legs), Decimal("0"))
-    fee_default = Decimal("0")
-    for fee in fee_legs:
-        fee_slices = fee.explicit or _full(config.expense_category, fee.number)
-        for item, amount in zip(fee_slices, _signed(fee_slices, fee.number)):
-            expenses[(item.name, fee.currency)] += amount
-            events.append(FlowEvent(transaction.date, "expense", item.name, fee.currency, amount, transaction.source))
-        for name in fee.tracking:
-            tracking[(name, fee.currency)] += fee.number
-            events.append(FlowEvent(transaction.date, "tracking", name, fee.currency, fee.number, transaction.source))
-        if fee.explicit is None:
-            fee_default += fee.number
-    if fee_default != 0:
-        events.append(
-            FlowEvent(
-                transaction.date,
-                "expense_default",
-                config.expense_category,
-                config.currency,
-                fee_default,
-                transaction.source,
-            )
-        )
 
     quantities = [abs(leg.number) for leg in security_legs]
     costs = [leg.cost_number * quantity for leg, quantity in zip(security_legs, quantities)]
@@ -868,7 +797,7 @@ def _apply_securities(
                 lot_date=leg.cost_date or transaction.date,
                 fee=fee_part,
             )
-        return Decimal("0"), fee_default
+        return Decimal("0"), Decimal("0")
 
     if any(leg.number <= 0 for leg in cash_legs):
         raise RuleError(
@@ -969,4 +898,4 @@ def _apply_securities(
         leg_gain = proceeds - cost
         key = (leg.account, leg.currency, fund, config.currency)
         realized[key] = realized.get(key, Decimal("0")) + leg_gain
-    return Decimal("0"), fee_default
+    return Decimal("0"), Decimal("0")

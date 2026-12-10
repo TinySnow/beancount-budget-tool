@@ -16,6 +16,7 @@ from .diagnostics import (
     _opening_issues,
 )
 from .errors import InputError, RuleError
+from .facts import commit_facts, derive_facts
 from .flow import handle_flow_transaction
 from .handlers import (
     _apply_card_purchase,
@@ -37,7 +38,6 @@ from .model import (
     ExpenseRow,
     FlowBookEvent,
     FlowBookRow,
-    FlowEvent,
     Issue,
     LimitRow,
     SecurityHoldingRow,
@@ -124,23 +124,9 @@ def month_bounds(month: str) -> tuple[date, date, date]:
 
 
 
-def _apply(
-    transaction: Transaction,
-    config,
-    state: EngineState,
-) -> tuple[Decimal, Decimal]:
-    balances = state.balances
-    actual = state.actual
-    unbudgeted = state.unbudgeted
-    expenses = state.expenses
-    tracking = state.tracking
-    debts = state.debts
-    debt_totals = state.debt_totals
-    events = state.events
-    mismatches = state.mismatches
-    allocation_events = state.allocation_events
-    holdings = state.holdings
-    realized = state.realized
+def _validate_transaction(transaction: Transaction) -> None:
+    """校验交易级 metadata；所有交易形态（含流水/证券）都先过这一关。"""
+
     for key in ("fund", "budget", "tracking"):
         if key in transaction.meta:
             raise RuleError(
@@ -168,78 +154,38 @@ def _apply(
                 "`budget-order` 必须写在交易头下面，不能写成分录 metadata",
                 "把这一行移到交易头下面、第一条分录前面",
             )
-    if not any(posting.number != 0 for posting in transaction.postings):
-        # 账本里的 0 元活动赠送等交易是空操作，不参与预算，也不报错。
-        return Decimal("0"), Decimal("0")
-    if transaction.flag == "P":
-        return _apply_pad(transaction, config, state)
 
-    legs = _parse_legs(transaction, config.currency, config)
+
+def _apply_legs(
+    legs,
+    transaction: Transaction,
+    config,
+    state: EngineState,
+) -> None:
+    """按交易形态处理资产/用途/持仓；收入、消费、负债统计由 facts 投影。"""
+
     roots = {leg.root for leg in legs}
     if any(_account_kind(config, leg.account) == "securities" for leg in legs):
-        return _apply_securities(legs, transaction, config, state)
+        _apply_securities(legs, transaction, config, state)
+        return
     if roots == {"Assets", "Income"}:
-        income_default = _apply_income(legs, transaction, config, state)
-        if income_default != 0:
-            events.append(
-                FlowEvent(
-                    transaction.date,
-                    "income_default",
-                    config.income_category,
-                    config.currency,
-                    income_default,
-                    transaction.source,
-                )
-            )
-        return income_default, Decimal("0")
+        _apply_income(legs, transaction, config, state)
+        return
     if roots == {"Assets", "Expenses"}:
-        expense_default = _apply_expense(legs, transaction, config, state)
-        if expense_default != 0:
-            events.append(
-                FlowEvent(
-                    transaction.date,
-                    "expense_default",
-                    config.expense_category,
-                    config.currency,
-                    expense_default,
-                    transaction.source,
-                )
-            )
-        return Decimal("0"), expense_default
+        _apply_expense(legs, transaction, config, state)
+        return
     if roots == {"Assets"}:
         _apply_transfer(legs, transaction, state, config.currency)
-        return Decimal("0"), Decimal("0")
+        return
     if roots in ({"Expenses", "Liabilities"}, {"Assets", "Expenses", "Liabilities"}):
-        expense_default = _apply_card_purchase(legs, transaction, config, state)
-        if expense_default != 0:
-            events.append(
-                FlowEvent(
-                    transaction.date,
-                    "expense_default",
-                    config.expense_category,
-                    config.currency,
-                    expense_default,
-                    transaction.source,
-                )
-            )
-        return Decimal("0"), expense_default
+        _apply_card_purchase(legs, transaction, config, state)
+        return
     if roots == {"Assets", "Income", "Liabilities"}:
-        income_default = _apply_income_liability(legs, config, state)
-        if income_default != 0:
-            events.append(
-                FlowEvent(
-                    transaction.date,
-                    "income_default",
-                    config.income_category,
-                    config.currency,
-                    income_default,
-                    transaction.source,
-                )
-            )
-        return income_default, Decimal("0")
+        _apply_income_liability(legs, transaction, config, state)
+        return
     if roots == {"Assets", "Liabilities"}:
         _apply_debt(legs, transaction, config, state)
-        return Decimal("0"), Decimal("0")
+        return
     raise RuleError(
         "SHAPE_UNSUPPORTED",
         f"里程碑 2.5 暂不支持这种交易形态：{' + '.join(sorted(roots))}",
@@ -437,10 +383,7 @@ def compute(
     mismatches = state.mismatches
     holdings = state.holdings
     realized = state.realized
-    expenses = state.expenses
-    tracking = state.tracking
     debts = state.debts
-    debt_totals = state.debt_totals
     events = state.events
     issues: list[Issue] = []
     warnings: list[BalanceWarning] = []
@@ -461,40 +404,52 @@ def compute(
                 transaction.source,
                 f"{transaction.payee} {transaction.narration}".strip(),
             )
-        flow = handle_flow_transaction(transaction, config, balances)
-        if flow is not None:
-            if flow.issues:
-                details = _balance_details(transaction, balances, holdings)
-                issues.extend(
-                    Issue(
-                        code=issue.code,
-                        at=issue.at,
-                        problem=issue.problem,
-                        evidence=issue.evidence,
-                        fix=issue.fix,
-                        after=issue.after,
-                        details=issue.details or details,
-                    )
-                    for issue in flow.issues
-                )
-                if not collect_all:
-                    break
-                continue
-            for delta in flow.balance_deltas:
-                _add(balances, delta.account, delta.subject, delta.currency, delta.amount)
-                actual[(delta.account, delta.currency)] += delta.amount
-            for delta in flow.book_deltas:
-                book[(delta.account, delta.subject, delta.currency)] += delta.amount
-            for adjustment in flow.adjustments:
-                allocation_events.append(
-                    (transaction.date, adjustment.subject, adjustment.currency, adjustment.amount)
-                )
-            flow_events.extend(flow.events)
-            if isinstance(balances, TraceBalances):
-                warnings.extend(balances.collect_warnings(transaction))
-            continue
         try:
-            _apply(transaction, config, state)
+            _validate_transaction(transaction)
+            if not any(posting.number != 0 for posting in transaction.postings):
+                # 账本里的 0 元活动赠送等交易是空操作，不参与预算，也不报错。
+                continue
+            if transaction.flag == "P":
+                _apply_pad(transaction, config, state)
+                continue
+            legs = _parse_legs(transaction, config.currency, config)
+            flow = handle_flow_transaction(transaction, config, balances)
+            if flow is not None:
+                if flow.issues:
+                    details = _balance_details(transaction, balances, holdings)
+                    issues.extend(
+                        Issue(
+                            code=issue.code,
+                            at=issue.at,
+                            problem=issue.problem,
+                            evidence=issue.evidence,
+                            fix=issue.fix,
+                            after=issue.after,
+                            details=issue.details or details,
+                        )
+                        for issue in flow.issues
+                    )
+                    if not collect_all:
+                        break
+                    continue
+                for delta in flow.balance_deltas:
+                    _add(balances, delta.account, delta.subject, delta.currency, delta.amount)
+                    actual[(delta.account, delta.currency)] += delta.amount
+                for delta in flow.book_deltas:
+                    book[(delta.account, delta.subject, delta.currency)] += delta.amount
+                for adjustment in flow.adjustments:
+                    allocation_events.append(
+                        (transaction.date, adjustment.subject, adjustment.currency, adjustment.amount)
+                    )
+                flow_events.extend(flow.events)
+                commit_facts(
+                    derive_facts(transaction, legs, config), config, state
+                )
+                if isinstance(balances, TraceBalances):
+                    warnings.extend(balances.collect_warnings(transaction))
+                continue
+            _apply_legs(legs, transaction, config, state)
+            commit_facts(derive_facts(transaction, legs, config), config, state)
         except RuleError as error:
             if isinstance(balances, TraceBalances):
                 # 失败交易可能只改了一半状态，不生成警告，但结束本次快照。
