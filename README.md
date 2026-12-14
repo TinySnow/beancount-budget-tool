@@ -134,10 +134,14 @@ python3.12 -m venv .venv
 
 ### 查流水
 
+> 本仓库只放代码，不放账本配置。实际的 `config.yml`、`budgets.yml` 放在账本仓库的
+> `budget/` 目录（例如 `/Users/snow/homelab/projects/beancount/budget/config.yml`）；
+> 旧版本仓库里的 `real/` 是过期的本地配置，已经删除。
+
 ```bash
 # 查 2026-07 的「生活费」流水，默认最新在前
 budget-tool query flow \
-  --config real/config.yml \
+  --config ../beancount/budget/config.yml \
   --from 2026-07 --to 2026-07 \
   --subject 生活费
 
@@ -146,7 +150,7 @@ budget-tool query flow ... --order asc
 
 # 查某个 flow 账户的累计申赎
 budget-tool query flow \
-  --config real/config.yml \
+  --config ../beancount/budget/config.yml \
   --from 2026-07 --to 2026-07 \
   --account 'Assets:Invest-投资:基金:支付宝:某基金'
 ```
@@ -178,7 +182,7 @@ UTF-8；同一输入两次导出逐字节一致。金额导出保留完整精度
 ## TUI
 
 ```bash
-budget-tool tui --config real/config.yml --month 2026-07
+budget-tool tui --config ../beancount/budget/config.yml --month 2026-07
 ```
 
 按键：
@@ -209,6 +213,9 @@ TUI 每秒检查配置、预算和 `.bean` 文件的 mtime；保存后自动重�
 工资周期模式下周期未结束会显示“未结束”，不会把月底当作周期终点。
 
 ## 配置
+
+> 配置文件放在账本仓库里（`beancount/budget/config.yml` 与 `beancount/budget/budgets.yml`），
+> 和账本一起版本管理；本仓库不含任何真实账本的配置。
 
 最小配置：
 
@@ -314,6 +321,7 @@ Windows 版本解压后运行整个文件夹，不要只拿走 `budget-tool.exe`
 
 ## 文档
 
+- [使用手册](docs/使用手册.md)
 - [配置参考](docs/配置.md)
 - [导出与查询](docs/导出与查询.md)
 - [架构概要](docs/架构概要.md)
