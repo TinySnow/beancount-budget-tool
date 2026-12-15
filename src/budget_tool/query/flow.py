@@ -420,19 +420,34 @@ def _money(value: Decimal) -> str:
 def _render_flow_tui(
     result: QueryFlowResult, diagnostic: bool, max_width: int
 ) -> str:
-    """TUI 用的流水排版：字段做成对齐卡片，长账户/来源自动折行。"""
+    """TUI 流水排版：表头居中、表身列对齐，宽度超出由 TUI 横向滚动。"""
 
-    from ..report import _pad, _width, _wrap_text
+    from ..report import _pad, _width
 
-    def card(fields: list[tuple[str, str]]) -> list[str]:
-        label_width = max(_width(label + "：") for label, _ in fields)
-        lines: list[str] = []
-        for label, value in fields:
-            prefix = "  " + _pad(label + "：", label_width)
-            chunks = _wrap_text(value, max(8, max_width - _width(prefix)))
-            lines.append(prefix + chunks[0])
-            lines.extend(" " * _width(prefix) + chunk for chunk in chunks[1:])
-        return lines
+    def center(text: str, width: int) -> str:
+        gap = max(0, width - _width(text))
+        return " " * (gap // 2) + text + " " * (gap - gap // 2)
+
+    def table(headers, rows, aligns) -> list[str]:
+        widths = [
+            max([_width(headers[index]), *(_width(row[index]) for row in rows)])
+            for index in range(len(headers))
+        ]
+        out = [
+            "  "
+            + "  ".join(
+                center(headers[index], widths[index]) for index in range(len(headers))
+            )
+        ]
+        for row in rows:
+            out.append(
+                "  "
+                + "  ".join(
+                    _pad(row[index], widths[index], right=aligns[index] == "right")
+                    for index in range(len(headers))
+                )
+            )
+        return out
 
     def account(row: QueryFlowRow) -> str:
         if row.kind == "flow_book":
@@ -452,45 +467,51 @@ def _render_flow_tui(
             "不能作为月报结论。"
         )
     lines.append("")
-
-    def boundary_rows(rows) -> list[str]:
-        out: list[str] = []
-        if not rows:
-            return ["  （无）"]
-        for index, row in enumerate(rows):
-            if index:
-                out.append("")
-            fields = [("账户", account(row))]
-            if result.subject is None:
-                fields.append(("用途", row.subject))
-            fields.extend([("币种", row.currency), ("余额", balance(row))])
-            out.extend(card(fields))
-        return out
-
     lines.append("【期初】")
-    lines.extend(boundary_rows(result.opening))
+    if result.opening:
+        rows = [
+            (account(row), row.subject, row.currency, balance(row))
+            for row in result.opening
+        ]
+        lines.extend(
+            table(("账户", "用途", "币种", "余额"), rows, ("left", "left", "left", "right"))
+        )
+    else:
+        lines.append("  （无）")
     lines.extend(["", "【逐笔变动】"])
     if result.changes:
-        for index, row in enumerate(result.changes):
-            if index:
-                lines.append("")
-            fields = [("日期", f"{row.date:%Y-%m-%d}")]
-            if result.account is None:
-                fields.append(("账户", account(row)))
-            if result.subject is None:
-                fields.append(("用途", row.subject))
-            fields += [
-                ("摘要", row.description),
-                ("变动", _money(row.amount)),
-                ("变动后余额", balance(row)),
-                ("来源", row.source),
-            ]
-            lines.extend(card(fields))
+        rows = [
+            (
+                f"{row.date:%Y-%m-%d}",
+                account(row),
+                row.subject,
+                row.description,
+                _money(row.amount),
+                balance(row),
+                row.source,
+            )
+            for row in result.changes
+        ]
+        lines.extend(
+            table(
+                ("日期", "账户", "用途", "摘要", "变动", "变动后余额", "来源"),
+                rows,
+                ("left", "left", "left", "left", "right", "right", "left"),
+            )
+        )
     else:
         lines.append("  （无）")
     lines.extend(["", "【期末】"])
-    lines.extend(boundary_rows(result.closing))
-
+    if result.closing:
+        rows = [
+            (account(row), row.subject, row.currency, balance(row))
+            for row in result.closing
+        ]
+        lines.extend(
+            table(("账户", "用途", "币种", "余额"), rows, ("left", "left", "left", "right"))
+        )
+    else:
+        lines.append("  （无）")
     if any(
         row.kind == "flow_book"
         for row in (*result.opening, *result.changes, *result.closing)

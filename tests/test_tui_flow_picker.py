@@ -241,7 +241,7 @@ def test_y_copies_full_plain_flow_text_not_just_viewport(tmp_path, monkeypatch) 
     asyncio.run(scenario())
 
 
-def test_tui_flow_renderer_uses_aligned_cards_when_narrow(tmp_path: Path) -> None:
+def test_tui_flow_renderer_uses_wide_aligned_table(tmp_path: Path) -> None:
     from budget_tool.query import query_flow, render_flow_text
     from budget_tool.report import _width
 
@@ -250,25 +250,93 @@ def test_tui_flow_renderer_uses_aligned_cards_when_narrow(tmp_path: Path) -> Non
     text = render_flow_text(result, max_width=42)
     lines = text.splitlines()
 
-    # 章节顺序正确，长账户/来源按宽度折行，任何一行都不超过可用宽度。
+    # 章节顺序正确；TUI 流水不再折行，也不使用卡片标签。
     assert lines.index("【期初】") < lines.index("【逐笔变动】") < lines.index("【期末】")
-    assert all(_width(line) <= 42 for line in lines)
-    assert "  日期：" in text
-    assert "  摘要：" in text
-    assert "  来源：" in text
-    # 指定预算科目后不再逐行重复固定的“用途”。
-    assert "  用途：" not in text
+    assert any(_width(line) > 42 for line in lines)
+    assert "  日期：" not in text
+    assert "  摘要：" not in text
+
+    header_index = lines.index("【逐笔变动】") + 1
+    header = lines[header_index]
+    data = lines[header_index + 1]
+    assert header.lstrip().startswith("日期")
+    assert "账户" in header and "摘要" in header and "来源" in header
+    # 一行就是一条完整流水：日期、账户和来源都在同一行，交给横向滚动。
+    assert data.startswith("  2026-03-06")
+    assert "Assets:Bank" in data and "存银行" in data and "main.bean:" in data
+    # 表格每行宽度一致；表头在各自列内填充到同一宽度。
+    assert _width(header) == _width(data)
 
 
-def test_tui_report_sections_wrap_tables_at_available_width(tmp_path: Path) -> None:
-    from budget_tool.engine import compute
-    from budget_tool.report import _width, report_sections
+def test_tui_flow_view_scrolls_horizontally_with_arrows(tmp_path: Path) -> None:
+    import asyncio
 
-    analysis = compute(_write_case(tmp_path), "2026-03")
-    sections = dict(report_sections(analysis, max_width=32))
-    for title in ("账户用途分布", "本期流量", "用途汇总"):
-        assert title in sections
-        for line in sections[title].splitlines():
-            assert _width(line) <= 32, (title, line)
-    # 窄宽度下表格转为“标签：值”的对齐卡片，不靠不可控的终端折行。
-    assert "  账户：" in sections["账户用途分布"]
+    config = _write_case(tmp_path)
+
+    async def scenario() -> None:
+        from budget_tool.tui import BudgetTui
+
+        app = BudgetTui(config, "2026-03")
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            await pilot.press("f")
+            subject_number = next(o.number for o in app._pick_options if o.value == "旅游")
+            app.query_one("#action-input").value = str(subject_number)
+            await pilot.press("enter")
+            app.query_one("#action-input").value = "0"
+            await pilot.press("enter")
+            await pilot.pause()
+            main = app.query_one("#main-pane")
+            body = app.query_one("#body")
+            assert app._show_query
+            assert "view-scroll-x" in body.classes
+            assert main.max_scroll_x > 0
+            assert main.scroll_x == 0
+
+            await pilot.press("right")
+            await pilot.pause()
+            assert main.scroll_x == 8
+            await pilot.press("left")
+            await pilot.pause()
+            assert main.scroll_x == 0
+
+            # 退出流水后左右键恢复为报告分区切换。
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not app._show_query
+            before = app._section_index
+            await pilot.press("right")
+            await pilot.pause()
+            assert app._section_index != before
+
+    asyncio.run(scenario())
+
+
+def test_tui_report_view_scrolls_horizontally_with_shift_arrows(tmp_path: Path) -> None:
+    import asyncio
+
+    config = _write_case(tmp_path)
+
+    async def scenario() -> None:
+        from budget_tool.tui import BudgetTui
+
+        app = BudgetTui(config, "2026-03")
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            titles = [title for title, _text in app._sections]
+            app._section_index = titles.index("本期流量")
+            app._update_view()
+            await pilot.pause()
+            main = app.query_one("#main-pane")
+            body = app.query_one("#body")
+            assert "view-scroll-x" in body.classes
+            assert main.max_scroll_x > 0
+            assert main.scroll_x == 0
+            await pilot.press("shift+right")
+            await pilot.pause()
+            assert main.scroll_x == 8
+            await pilot.press("shift+left")
+            await pilot.pause()
+            assert main.scroll_x == 0
+
+    asyncio.run(scenario())

@@ -22,7 +22,7 @@ from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import ScrollableContainer
 from textual.widgets import Header, Input, Static
 
 from .audit import (
@@ -415,6 +415,17 @@ def flow_picker_options(result) -> tuple[tuple[PickOption, ...], dict[str, tuple
     return subject_options, account_options
 
 
+class _MainScroll(ScrollableContainer):
+    """可双向滚动的正文容器；方向键统一交给 App 决定滚动还是切分区。"""
+
+    BINDINGS = [
+        Binding("up", "app.move_up", show=False),
+        Binding("down", "app.move_down", show=False),
+        Binding("left", "app.prev_section", show=False),
+        Binding("right", "app.next_section", show=False),
+    ]
+
+
 class BudgetTui(App):
     """只读终端界面；不编辑账本，除显式导出外不写文件。"""
 
@@ -423,6 +434,7 @@ class BudgetTui(App):
     Screen { layout: vertical; }
     #main-pane { height: 1fr; }
     #body { padding: 1 2; width: 100%; color: $text; }
+    #body.view-scroll-x { text-wrap: nowrap; width: auto; min-width: 100%; }
     /* 不同状态/分区用不同颜色；红色只保留给警告（超支、负余额）。 */
     #body.view-report { color: $text; }
     #body.view-limits { color: $success; }
@@ -466,6 +478,8 @@ class BudgetTui(App):
         Binding("]", "next_period", "切换周期", key_display="[/]"),
         Binding("up", "move_up", "选择待审条目/向上滚动", show=False),
         Binding("down", "move_down", "选择待审条目/向下滚动", show=False),
+        Binding("shift+left", "scroll_left", "报告左右滑动", show=False),
+        Binding("shift+right", "scroll_right", "报告左右滑动", show=False),
     ]
 
     def __init__(self, config_path: Path, month: str | None = None) -> None:
@@ -517,7 +531,7 @@ class BudgetTui(App):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with VerticalScroll(id="main-pane"):
+        with _MainScroll(id="main-pane"):
             yield Static("载入中…", id="body", markup=False)
         # 底部固定提示栏：每个界面都写明当前可用按键，不靠用户猜。
         yield Static("", id="hints", markup=False)
@@ -527,32 +541,6 @@ class BudgetTui(App):
         self._snapshot = _snapshot(self.config_path)
         self.refresh_view()
         self.set_interval(1.0, self._poll)
-
-    def on_resize(self, event) -> None:
-        """窗口宽度变化时重新排版，不重新读账本。"""
-
-        if self._analysis is None or self._analysis.status != "certified":
-            return
-        old_section = (
-            self._sections[self._section_index][0]
-            if self._sections and self._section_index < len(self._sections)
-            else None
-        )
-        self._sections = report_sections(
-            self._analysis, max_width=self._report_width()
-        )
-        titles = [title for title, _text in self._sections]
-        self._section_index = (
-            titles.index(old_section) if old_section in titles else 0
-        )
-        if self._show_query and self._query_result is not None:
-            self._query_text = self._flow_text(
-                self._query_result,
-                self._query_subject,
-                self._query_account,
-                self._query_diagnostic,
-            )
-        self._update_view()
 
     def _poll(self) -> None:
         current = _snapshot(self.config_path)
@@ -641,7 +629,7 @@ class BudgetTui(App):
             else None
         )
         if analysis.status == "certified":
-            self._sections = report_sections(analysis, max_width=self._report_width())
+            self._sections = report_sections(analysis)
         else:
             self._sections = ()
         titles = [title for title, _text in self._sections]
@@ -704,6 +692,7 @@ class BudgetTui(App):
             text = self._query_text
             order_text = "正序" if self._query_order == "asc" else "倒序"
             view = f"流水 · {self._query_subject}（{order_text}）"
+            body_class = "view-report view-scroll-x"
         elif self._show_config:
             text = self._config_text
             view = "配置"
@@ -730,10 +719,11 @@ class BudgetTui(App):
                 f"{prefix} · {section_title}"
                 f"（{self._section_index + 1}/{len(self._sections)}）"
             )
-            body_class = _section_class(section_title)
+            body_class = _section_class(section_title) + " view-scroll-x"
         else:
             text = self._report
             view = "区间报告" if self._show_range else "报告"
+            body_class = "view-report view-scroll-x"
         self._body_text = text
         if self._message:
             text = f"{self._message}\n\n{text}"
@@ -775,20 +765,13 @@ class BudgetTui(App):
         return max(24, self.size.width - 6)
 
     def _flow_text(self, result, subject: str, account: str | None, pending: bool) -> str:
-        """TUI 流水文本：筛选行也按宽度折行，再交给宽度感知的卡片排版。"""
+        """TUI 流水文本：宽表交给 ScrollableContainer 横向滚动。"""
 
         from .query import render_flow_text
-        from .report import _wrap_lines
 
         filter_line = f"预算科目：{subject} · 会计科目：{account or '不指定（全部）'}"
-        return (
-            _wrap_lines(filter_line, self._report_width())
-            + "\n"
-            + render_flow_text(
-                result,
-                diagnostic=pending,
-                max_width=self._report_width(),
-            )
+        return filter_line + "\n" + render_flow_text(
+            result, diagnostic=pending, max_width=self._report_width()
         )
 
     def _context_label(self) -> str:
@@ -828,7 +811,7 @@ class BudgetTui(App):
         if self._show_query:
             order_text = "正序" if self._query_order == "asc" else "倒序"
             return (
-                f"o 切换正序/倒序（当前 {order_text}） · a 切换会计科目 · "
+                f"←/→ 左右滑动 · o 切换正序/倒序（当前 {order_text}） · a 切换会计科目 · "
                 "y 复制整份流水 · f 再查一个预算科目 · Esc 返回 · h 全部按键 · q 退出"
             )
         if self._show_config:
@@ -853,7 +836,7 @@ class BudgetTui(App):
             total = len(self._sections)
             position = f"（{self._section_index + 1}/{total}）" if total else ""
             return (
-                f"←/→ 分区{position} · v 重选区间 · Esc 返回月报/周期 · "
+                f"←/→ 分区{position} · Shift+←/→ 左右滑 · v 重选区间 · Esc 返回月报/周期 · "
                 "p 待审 · e 导出 · f 查流水 · y 复制本分区 · r 重算 · h 全部按键 · q 退出"
             )
         total = len(self._sections)
@@ -861,7 +844,7 @@ class BudgetTui(App):
             f"（{self._section_index + 1}/{total}）" if total else ""
         )
         return (
-            f"←/→ 分区{position} · [/] 周期 · g 跳日期 · v 区间 · p 待审 · "
+            f"←/→ 分区{position} · Shift+←/→ 左右滑 · [/] 周期 · g 跳日期 · v 区间 · p 待审 · "
             "e 导出 · f 查流水 · y 复制本分区 · s 配置 · c 周期模式 · r 重算 · h 全部按键 · q 退出"
         )
 
@@ -966,16 +949,30 @@ class BudgetTui(App):
     # ------------------------------------------------------------ 分区与周期
 
     def action_next_section(self) -> None:
+        if self._show_query:
+            self.query_one("#main-pane").scroll_relative(x=8, animate=False)
+            return
         self._show_help = False
         if self._sections and not self._show_pending and not self._show_config:
             self._section_index = (self._section_index + 1) % len(self._sections)
             self._update_view()
+            self.query_one("#main-pane").scroll_to(x=0, animate=False)
 
     def action_prev_section(self) -> None:
+        if self._show_query:
+            self.query_one("#main-pane").scroll_relative(x=-8, animate=False)
+            return
         self._show_help = False
         if self._sections and not self._show_pending and not self._show_config:
             self._section_index = (self._section_index - 1) % len(self._sections)
             self._update_view()
+            self.query_one("#main-pane").scroll_to(x=0, animate=False)
+
+    def action_scroll_left(self) -> None:
+        self.query_one("#main-pane").scroll_relative(x=-8, animate=False)
+
+    def action_scroll_right(self) -> None:
+        self.query_one("#main-pane").scroll_relative(x=8, animate=False)
 
     def action_move_up(self) -> None:
         if self._input_mode in {"flow_subject", "flow_account"} and self._pick_options:
@@ -1354,6 +1351,7 @@ class BudgetTui(App):
         self._query_subject = subject
         self._query_account = account
         self._update_view()
+        self.query_one("#main-pane").scroll_to(x=0, animate=False)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "action-input":
@@ -1398,6 +1396,7 @@ class BudgetTui(App):
         self._show_query = False
         self._show_pending = self._query_return_pending
         self._update_view()
+        self.query_one("#main-pane").scroll_to(x=0, animate=False)
 
 
 def _section_class(title: str) -> str:

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import unicodedata
 from collections import defaultdict
-from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -30,70 +29,9 @@ def _money(value: Decimal) -> str:
     whole, fraction = text.split(".", 1)
     return f"{whole}.{fraction.ljust(2, '0')}"
 
-# TUI 传入可用宽度；None 时保持命令行/导出的原有表格输出。
-_MAX_WIDTH: ContextVar[int | None] = ContextVar("report_max_width", default=None)
-
-
-def _wrap_text(text: str, width: int) -> list[str]:
-    """按显示宽度折行，中文按两格宽计算。"""
-
-    if width <= 0:
-        return [text]
-    lines: list[str] = []
-    current = ""
-    current_width = 0
-    for char in text:
-        char_width = _width(char)
-        if current and current_width + char_width > width:
-            lines.append(current)
-            current, current_width = char, char_width
-        else:
-            current += char
-            current_width += char_width
-    lines.append(current)
-    return lines
-
-
-def _card_table(headers: tuple[str, ...], rows, max_width: int) -> list[str]:
-    """放不下横向表格时，把每条记录改为对齐的“标签：值”卡片。"""
-
-    label_width = max(_width(header + "：") for header in headers)
-    lines: list[str] = []
-    for row_index, row in enumerate(rows):
-        if row_index:
-            lines.append("")
-        for header, cell in zip(headers, row):
-            prefix = "  " + _pad(header + "：", label_width)
-            chunks = _wrap_text(cell, max(8, max_width - _width(prefix)))
-            lines.append(prefix + chunks[0])
-            lines.extend(" " * _width(prefix) + chunk for chunk in chunks[1:])
-    return lines
-
-
-
-def _wrap_lines(text: str, max_width: int) -> str:
-    """把非表格的长句也按宽度折行，并保留原有前导缩进。"""
-
-    result: list[str] = []
-    for line in text.splitlines():
-        if _width(line) <= max_width or not line.strip():
-            result.append(line)
-            continue
-        stripped = line.lstrip(" ")
-        indent = line[: len(line) - len(stripped)]
-        chunks = _wrap_text(stripped, max(8, max_width - _width(indent)))
-        result.append(indent + chunks[0])
-        result.extend(" " * _width(indent) + chunk for chunk in chunks[1:])
-    return "\n".join(result)
-
-
 def _table(headers: tuple[str, ...], rows) -> list[str]:
     all_rows = [headers, *rows]
     widths = [max(_width(row[i]) for row in all_rows) for i in range(len(headers))]
-    natural_width = 2 + sum(widths) + 2 * (len(headers) - 1)
-    max_width = _MAX_WIDTH.get()
-    if max_width is not None and natural_width > max_width:
-        return _card_table(headers, rows, max_width)
     return [
         "  " + "  ".join(
             _pad(cell, widths[i], right=(i == len(headers) - 1 and row_i > 0))
@@ -412,25 +350,11 @@ def render(analysis: Analysis) -> str:
         return pending_text(analysis)
     return build_report(analysis).text()
 
-def report_sections(analysis: Analysis, *, max_width: int | None = None) -> tuple[tuple[str, str], ...]:
-    """返回（标题，文本）分区；总览包含报告头，结构来自同一份 ReportDocument。
+def report_sections(analysis: Analysis) -> tuple[tuple[str, str], ...]:
+    """返回（标题，文本）分区；总览包含报告头，结构来自同一份 ReportDocument。"""
 
-    `max_width` 是 TUI 的可用字符宽度：表格放不下时改成分行对齐的卡片，
-    不截断内容；不传时保持命令行报告的完整表格。
-    """
-
-    token = _MAX_WIDTH.set(max_width) if max_width is not None else None
-    try:
-        document = build_report(analysis)
-    finally:
-        if token is not None:
-            _MAX_WIDTH.reset(token)
-    result = []
-    for section in document.sections:
-        text = section.text()
-        if section.title == "总览":
-            text = "\n".join(document.header) + "\n\n" + text
-        if max_width is not None:
-            text = _wrap_lines(text, max_width)
-        result.append((section.title, text))
-    return tuple(result)
+    document = build_report(analysis)
+    return tuple(
+        (section.title, ("\n".join(document.header) + "\n\n" if section.title == "总览" else "") + section.text())
+        for section in document.sections
+    )
