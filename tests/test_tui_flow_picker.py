@@ -189,3 +189,53 @@ def test_flow_picker_escape_arrows_invalid_number_and_stale_snapshot(tmp_path: P
             assert not app._show_query
 
     asyncio.run(scenario())
+
+
+def test_y_copies_full_plain_flow_text_not_just_viewport(tmp_path, monkeypatch) -> None:
+    """y 复制整份流水文本，不依赖拖动选区，也不包含 TUI 边框。"""
+
+    import asyncio
+    from types import SimpleNamespace
+
+    from budget_tool import tui
+
+    config = _write_case(tmp_path)
+    copied: list[str] = []
+
+    def fake_run(args, **kwargs):
+        assert args == ["pbcopy"]
+        copied.append(kwargs["input"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(tui.sys, "platform", "darwin")
+    monkeypatch.setattr(tui.subprocess, "run", fake_run)
+
+    async def scenario() -> None:
+        from budget_tool.tui import BudgetTui
+
+        app = BudgetTui(config, "2026-03")
+        async with app.run_test(size=(78, 12)) as pilot:
+            await pilot.pause()
+            await pilot.press("f")
+            subject_number = next(o.number for o in app._pick_options if o.value == "旅游")
+            app.query_one("#action-input").value = str(subject_number)
+            await pilot.press("enter")
+            app.query_one("#action-input").value = "0"
+            await pilot.press("enter")
+            await pilot.pause()
+            full_query = app._query_text
+            assert app._show_query
+            assert len(full_query.splitlines()) > 8  # 比可视区域长，不能靠拖选整份复制
+
+            await pilot.press("y")
+            await pilot.pause()
+            assert copied == [full_query]
+            assert "预算科目：旅游" in copied[0]
+            assert "【期初】" in copied[0]
+            assert "y 复制整份流水" in app._hints_text
+            assert "已复制当前内容" in app._last_message
+            # 边框是 TUI 绘制的字符，正式复制文本里不应出现。
+            for border in ("╭", "╮", "│", "─"):
+                assert border not in copied[0]
+
+    asyncio.run(scenario())

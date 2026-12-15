@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+import sys
 from calendar import monthrange
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -419,7 +421,7 @@ class BudgetTui(App):
     TITLE = "Beancount 预算"
     CSS = """
     Screen { layout: vertical; }
-    #main-pane { height: 1fr; border: solid $accent; }
+    #main-pane { height: 1fr; }
     #body { padding: 1 2; width: 100%; color: $text; }
     /* 不同状态/分区用不同颜色；红色只保留给警告（超支、负余额）。 */
     #body.view-report { color: $text; }
@@ -452,6 +454,7 @@ class BudgetTui(App):
         Binding("f", "query_flow", "查流水", show=False),
         Binding("o", "toggle_order", "流水正序/倒序", show=False),
         Binding("a", "pick_account", "切换流水会计科目", show=False),
+        Binding("y", "copy_view", "复制当前内容", show=False),
         Binding("e", "export", "导出", show=False),
         Binding("g", "goto_date", "跳转月份/日期", show=False),
         Binding("v", "toggle_range", "区间汇总", show=False),
@@ -500,6 +503,7 @@ class BudgetTui(App):
         self._query_start: date | None = None
         self._query_end: date | None = None
         self._query_return_pending = False
+        self._body_text = ""
         self._pick_options: tuple[PickOption, ...] = ()
         self._pick_cursor = 0
         self._pick_kind: str | None = None
@@ -702,6 +706,7 @@ class BudgetTui(App):
         else:
             text = self._report
             view = "区间报告" if self._show_range else "报告"
+        self._body_text = text
         if self._message:
             text = f"{self._message}\n\n{text}"
             self._message = ""
@@ -769,17 +774,17 @@ class BudgetTui(App):
                 return f"{input_widget.placeholder}    回车确认 · ↑/↓ 选择 · Esc 取消"
             return f"{input_widget.placeholder}    回车确认 · Esc 取消"
         if self._show_help:
-            return "Esc 或 h 返回 · q 退出"
+            return "Esc 或 h 返回 · y 复制 · q 退出"
         if self._show_query:
             order_text = "正序" if self._query_order == "asc" else "倒序"
             return (
                 f"o 切换正序/倒序（当前 {order_text}） · a 切换会计科目 · "
-                "f 再查一个预算科目 · Esc 返回 · h 全部按键 · q 退出"
+                "y 复制整份流水 · f 再查一个预算科目 · Esc 返回 · h 全部按键 · q 退出"
             )
         if self._show_config:
             return (
                 "s 或 Esc 关闭配置 · p 待审/报告 · f 查流水 · v 区间 · "
-                "r 重算 · h 全部按键 · q 退出"
+                "y 复制页面 · r 重算 · h 全部按键 · q 退出"
             )
         if self._show_pending and self._analysis is not None:
             items = self._pending_items()
@@ -791,15 +796,15 @@ class BudgetTui(App):
             position = f"（{self._pending_index + 1}/{len(items)}）" if items else ""
             return (
                 f"↑/↓ 选择{position} · Enter 完整建议 · t 筛选根因 · "
-                "f 查流水 · e 导出待审 · p 报告 · s 配置 · v 区间 · "
-                "r 重算 · h 全部按键 · q 退出"
+                "f 查流水 · e 导出待审 · y 复制当前页 · p 报告 · s 配置 · "
+                "v 区间 · r 重算 · h 全部按键 · q 退出"
             )
         if self._show_range:
             total = len(self._sections)
             position = f"（{self._section_index + 1}/{total}）" if total else ""
             return (
                 f"←/→ 分区{position} · v 重选区间 · Esc 返回月报/周期 · "
-                "p 待审 · e 导出 · f 查流水 · r 重算 · h 全部按键 · q 退出"
+                "p 待审 · e 导出 · f 查流水 · y 复制本分区 · r 重算 · h 全部按键 · q 退出"
             )
         total = len(self._sections)
         position = (
@@ -807,7 +812,7 @@ class BudgetTui(App):
         )
         return (
             f"←/→ 分区{position} · [/] 周期 · g 跳日期 · v 区间 · p 待审 · "
-            "e 导出 · f 查流水 · s 配置 · c 周期模式 · r 重算 · h 全部按键 · q 退出"
+            "e 导出 · f 查流水 · y 复制本分区 · s 配置 · c 周期模式 · r 重算 · h 全部按键 · q 退出"
         )
 
     def _salary_period_text(self) -> str:
@@ -1036,6 +1041,32 @@ class BudgetTui(App):
         self.refresh_view()
 
     # ------------------------------------------------------------ 导出
+
+    def _copy_text(self, text: str) -> None:
+        """写系统剪贴板：macOS 用 pbcopy，其他平台用终端的 OSC 52。"""
+
+        if sys.platform == "darwin":
+            try:
+                subprocess.run(
+                    ["pbcopy"], input=text, text=True, check=True, timeout=5
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            else:
+                self._clipboard = text
+                return
+        self.copy_to_clipboard(text)
+
+    def action_copy_view(self) -> None:
+        """复制当前整块内容（纯文本，不含 TUI 边框或被裁剪的可视文本）。"""
+
+        text = self._body_text
+        if not text.strip():
+            self._set_message("当前没有可复制的内容")
+            return
+        self._copy_text(text)
+        lines = text.count("\n") + 1
+        self._set_message(f"已复制当前内容（{lines} 行）")
 
     def action_export(self) -> None:
         self._show_help = False
