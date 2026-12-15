@@ -18,6 +18,7 @@ import json
 import os
 import tempfile
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -88,126 +89,6 @@ def _amount(value: Decimal | None) -> str | None:
     if value is None:
         return None
     return format(value, "f")
-
-
-def analysis_to_dict(analysis: Analysis) -> dict:
-    """里程碑 2 的稳定 JSON 形状；`compare.py` 依赖它，行为保持不变。"""
-
-    purpose_balances: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    for row in analysis.balances:
-        purpose_balances[(row.subject, row.currency)] += row.amount
-
-    return {
-        "tool": "beancount-budget",
-        "schema": 1,
-        "month": f"{analysis.period_start:%Y-%m}",
-        "mode": analysis.mode,
-        "status": analysis.status,
-        "period_start": analysis.period_start.isoformat(),
-        "period_end": analysis.period_end.isoformat(),
-        "as_of": analysis.as_of.isoformat(),
-        "currency": analysis.config.currency,
-        "purpose_balances": [
-            {"subject": subject, "currency": currency, "amount": _amount(amount)}
-            for (subject, currency), amount in sorted(purpose_balances.items())
-            if amount != 0
-        ],
-        "account_balances": [
-            {
-                "account": row.account,
-                "subject": row.subject,
-                "currency": row.currency,
-                "amount": _amount(row.amount),
-            }
-            for row in analysis.balances
-        ],
-        "expenses": [
-            {
-                "subject": row.subject,
-                "currency": row.currency,
-                "amount": _amount(row.amount),
-            }
-            for row in analysis.expenses
-        ],
-        "limits": [
-            {
-                "subject": row.subject,
-                "plan": _amount(row.plan),
-                "carryover": _amount(row.carryover),
-                "spent": _amount(row.spent),
-                "theoretical": _amount(row.theoretical),
-                "actual": _amount(row.actual),
-                "max_spendable": _amount(row.max_spendable),
-                "status": row.status,
-            }
-            for row in analysis.limits
-        ],
-        "allocations": [
-            {
-                "month": row.month,
-                "subject": row.subject,
-                "plan": _amount(row.plan),
-                "actual": _amount(row.actual),
-                "difference": _amount(row.difference),
-                "balance": _amount(row.balance),
-                "status": row.status,
-            }
-            for row in analysis.allocations
-        ],
-        "debts": [
-            {
-                "subject": row.subject,
-                "currency": row.currency,
-                "amount": _amount(row.amount),
-            }
-            for row in analysis.debts
-        ],
-        "flow_books": [
-            {
-                "account": row.account,
-                "subject": row.subject,
-                "currency": row.currency,
-                "amount": _amount(row.amount),
-            }
-            for row in analysis.flow_books
-        ],
-        "securities": [
-            {
-                "account": row.account,
-                "symbol": row.symbol,
-                "fund": row.fund,
-                "currency": row.currency,
-                "quantity": _amount(row.quantity),
-                "cost": _amount(row.cost),
-                "cost_unit": _amount(row.cost_unit),
-            }
-            for row in analysis.securities
-        ],
-        "securities_realized": [
-            {
-                "account": row.account,
-                "symbol": row.symbol,
-                "fund": row.fund,
-                "currency": row.currency,
-                "amount": _amount(row.amount),
-            }
-            for row in analysis.securities_realized
-        ],
-        "income_default": _amount(analysis.income_default),
-        "expense_default": _amount(analysis.expense_default),
-        "debt_borrowed": _amount(analysis.debt_borrowed),
-        "debt_repaid": _amount(analysis.debt_repaid),
-        "issues": [
-            {
-                "code": issue.code,
-                "file": issue.at.file if issue.at is not None else None,
-                "line": issue.at.line if issue.at is not None else None,
-                "problem": issue.problem,
-                "fix": issue.fix,
-            }
-            for issue in analysis.issues
-        ],
-    }
 
 
 def _group_of(code: str) -> str:
@@ -357,7 +238,7 @@ def report_document(analysis: Analysis) -> dict:
         if row.currency == currency:
             purposes[row.subject] += row.amount
 
-    return {
+    document = {
         "tool": _TOOL,
         "schema": _SCHEMA,
         "mode": analysis.mode,
@@ -610,6 +491,9 @@ def report_document(analysis: Analysis) -> dict:
             for issue in _ordered_issues(analysis)
         ],
     }
+    for section in _SECTIONS:
+        document[section.key] = _json_rows(section.key, document[section.key])
+    return document
 
 
 def issues_document(analysis: Analysis) -> dict:
@@ -695,8 +579,128 @@ def _csv_text(header: str, rows: list[list[str]]) -> str:
     return buffer.getvalue()
 
 
+@dataclass(frozen=True)
+class _Field:
+    """报告分区里的一个 JSON 字段，可选地映射到一个 CSV 列。"""
+
+    name: str
+    csv: str | None = None
+
+
+@dataclass(frozen=True)
+class _Section:
+    """一个分区字段表：JSON 和 CSV 都按这里的字段声明取值。"""
+
+    key: str
+    fields: tuple[_Field, ...]
+    kind: str | None = None          # 常量 kind；None 表示取行里的 kind
+    detail: tuple[str, ...] = ()
+    detail_text: tuple[str, ...] = ()
+    account_join: tuple[str, ...] = ()
+
+
+# 报告的唯一字段表。JSON 分区按 fields 的顺序和字段生成，CSV 按同一张表的
+# csv 列映射生成；不再为 CSV 另写一份字段搬运代码。
+_SECTIONS = (
+    _Section("limits", (
+        _Field("name", "name"), _Field("kind", "kind"), _Field("plan", "plan"),
+        _Field("carryover", "carryover"), _Field("spent", "spent"),
+        _Field("theoretical_remaining"), _Field("actual_remaining", "remaining"),
+        _Field("max_spendable"), _Field("overspend", "overspend"),
+        _Field("cash_shortfall", "cash_shortfall"), _Field("status"),
+        _Field("currency", "currency"),
+    ), detail=("status", "theoretical_remaining", "max_spendable")),
+    _Section("allocations", (
+        _Field("name", "name"), _Field("kind", "kind"), _Field("month"),
+        _Field("plan", "plan"), _Field("net_allocation", "net_allocation"),
+        _Field("difference", "difference"), _Field("balance", "balance"),
+        _Field("status"), _Field("currency", "currency"),
+    ), detail=("month", "status")),
+    _Section("range_movements", (
+        _Field("subject", "name"), _Field("currency", "currency"),
+        _Field("opening", "amount"), _Field("net_allocation", "net_allocation"),
+        _Field("closing", "balance"),
+    ), kind="range"),
+    _Section("balances", (
+        _Field("account", "account"), _Field("subject", "name"),
+        _Field("balance", "balance"), _Field("currency", "currency"),
+    ), kind="balance"),
+    _Section("warnings", (
+        _Field("kind", "kind"), _Field("title", "name"), _Field("lines"),
+    ), detail_text=("lines",)),
+    _Section("tracking", (
+        _Field("name", "name"), _Field("expense"), _Field("refund"),
+        _Field("net", "amount"), _Field("currency", "currency"),
+    ), kind="tracking", detail=("expense", "refund")),
+    _Section("debts", (
+        _Field("subject", "name"), _Field("balance", "balance"),
+        _Field("currency", "currency"),
+    ), kind="debt"),
+    _Section("unbudgeted", (
+        _Field("account", "account"), _Field("amount", "amount"),
+        _Field("currency", "currency"),
+    ), kind="unbudgeted"),
+    _Section("events", (
+        _Field("date"), _Field("kind", "kind"), _Field("subject", "name"),
+        _Field("amount", "amount"), _Field("currency", "currency"), _Field("source"),
+    ), detail=("date", "source")),
+    _Section("transfer_mismatches", (
+        _Field("date"), _Field("from_account"),
+        _Field("to_account"), _Field("currency", "currency"),
+        _Field("amount", "amount"), _Field("from_slices"), _Field("to_slices"),
+        _Field("source"),
+    ), kind="transfer", detail=("date", "from_slices", "to_slices", "source"),
+       account_join=("from_account", "to_account")),
+    _Section("securities", (
+        _Field("account", "account"), _Field("symbol", "name"),
+        _Field("fund"), _Field("currency", "currency"),
+        _Field("quantity", "quantity"), _Field("cost", "cost"),
+        _Field("cost_unit", "cost_unit"),
+    ), kind="holding", detail=("fund",)),
+    _Section("securities_lots", (
+        _Field("date"), _Field("kind", "kind"), _Field("account", "account"),
+        _Field("symbol", "name"), _Field("fund"), _Field("currency", "currency"),
+        _Field("quantity", "quantity"), _Field("cost_unit", "cost_unit"),
+        _Field("cost_total", "cost"), _Field("lot_date"), _Field("price_unit"),
+        _Field("proceeds", "amount"), _Field("fee"), _Field("realized"),
+        _Field("source"), _Field("description"),
+    ), detail=("fund", "lot_date", "date", "fee", "realized", "source")),
+    _Section("securities_realized", (
+        _Field("account", "account"), _Field("symbol", "name"),
+        _Field("fund"), _Field("currency", "currency"), _Field("amount", "amount"),
+    ), kind="realized", detail=("fund",)),
+    _Section("flow_books", (
+        _Field("account", "account"), _Field("subject", "name"),
+        _Field("currency", "currency"), _Field("amount", "amount"),
+    ), kind="flow_book"),
+)
+_SECTION_BY_KEY = {section.key: section for section in _SECTIONS}
+
+
+def _json_rows(key: str, rows) -> list[dict]:
+    """按字段表筛选/排序 JSON 行；与 CSV 共用同一份字段声明。"""
+
+    section = _SECTION_BY_KEY[key]
+    return [
+        {field.name: row[field.name] for field in section.fields}
+        for row in rows
+    ]
+
+
+def _detail_value(value: Any) -> Any:
+    """详情里的切片列表压成可读文本，其余值原样交给 `_detail`。"""
+
+    if isinstance(value, list):
+        if value and isinstance(value[0], dict):
+            return "、".join(
+                f"{item['name']} {item['amount']}" for item in value
+            )
+        return " | ".join(str(item) for item in value)
+    return value
+
+
 def _report_rows(document: dict) -> list[list[str]]:
-    """把报告文档摊平成一行一个数据点的长表。"""
+    """把报告文档摊平成一行一个数据点的长表；映射定义在 _SECTIONS。"""
 
     rows: list[list[str]] = []
     currency = document["currency"]
@@ -712,239 +716,33 @@ def _report_rows(document: dict) -> list[list[str]]:
         "expense_default",
     ):
         value = document["overview"][key]
-        if value is None:
-            continue
-        rows.append(
-            _csv_row(
-                section="overview",
-                kind="overview",
-                name=key,
-                currency=currency,
-                amount=value,
-            )
-        )
+        if value is not None:
+            rows.append(_csv_row(section="overview", kind="overview",
+                                 name=key, currency=currency, amount=value))
 
-    for row in document["limits"]:
-        rows.append(
-            _csv_row(
-                section="limits",
-                kind=row["kind"],
-                name=row["name"],
-                currency=row["currency"],
-                plan=row["plan"],
-                spent=row["spent"],
-                remaining=row["actual_remaining"],
-                carryover=row["carryover"],
-                overspend=row["overspend"],
-                cash_shortfall=row["cash_shortfall"],
-                detail=_detail(
-                    [
-                        ("status", row["status"]),
-                        ("theoretical_remaining", row["theoretical_remaining"]),
-                        ("max_spendable", row["max_spendable"]),
-                    ]
-                ),
-            )
-        )
-
-    for row in document["allocations"]:
-        rows.append(
-            _csv_row(
-                section="allocations",
-                kind=row["kind"],
-                name=row["name"],
-                currency=row["currency"],
-                plan=row["plan"],
-                net_allocation=row["net_allocation"],
-                difference=row["difference"],
-                balance=row["balance"],
-                detail=_detail(
-                    [("month", row["month"]), ("status", row["status"])]
-                ),
-            )
-        )
-
-    for row in document["range_movements"]:
-        rows.append(
-            _csv_row(
-                section="range_movements",
-                kind="range",
-                name=row["subject"],
-                currency=row["currency"],
-                net_allocation=row["net_allocation"],
-                balance=row["closing"],
-                amount=row["opening"],
-            )
-        )
-
-    for row in document["balances"]:
-        rows.append(
-            _csv_row(
-                section="balances",
-                kind="balance",
-                name=row["subject"],
-                account=row["account"],
-                currency=row["currency"],
-                balance=row["balance"],
-            )
-        )
-
-    for row in document["warnings"]:
-        rows.append(
-            _csv_row(
-                section="warnings",
-                kind=row["kind"],
-                name=row["title"],
-                detail=" | ".join(row["lines"]),
-            )
-        )
-
-    for row in document["tracking"]:
-        rows.append(
-            _csv_row(
-                section="tracking",
-                kind="tracking",
-                name=row["name"],
-                currency=row["currency"],
-                amount=row["net"],
-                detail=_detail(
-                    [("expense", row["expense"]), ("refund", row["refund"])]
-                ),
-            )
-        )
-
-    for row in document["debts"]:
-        rows.append(
-            _csv_row(
-                section="debts",
-                kind="debt",
-                name=row["subject"],
-                currency=row["currency"],
-                balance=row["balance"],
-            )
-        )
-
-    for row in document["unbudgeted"]:
-        rows.append(
-            _csv_row(
-                section="unbudgeted",
-                kind="unbudgeted",
-                account=row["account"],
-                currency=row["currency"],
-                amount=row["amount"],
-            )
-        )
-
-    for row in document["events"]:
-        rows.append(
-            _csv_row(
-                section="events",
-                kind=row["kind"],
-                name=row["subject"],
-                currency=row["currency"],
-                amount=row["amount"],
-                detail=_detail(
-                    [("date", row["date"]), ("source", row["source"])]
-                ),
-            )
-        )
-
-    for row in document["transfer_mismatches"]:
-        rows.append(
-            _csv_row(
-                section="transfer_mismatches",
-                kind="transfer",
-                account=f"{row['from_account']}->{row['to_account']}",
-                currency=row["currency"],
-                amount=row["amount"],
-                detail=_detail(
-                    [
-                        ("date", row["date"]),
-                        (
-                            "from_slices",
-                            "、".join(
-                                f"{item['name']} {item['amount']}"
-                                for item in row["from_slices"]
-                            ),
-                        ),
-                        (
-                            "to_slices",
-                            "、".join(
-                                f"{item['name']} {item['amount']}"
-                                for item in row["to_slices"]
-                            ),
-                        ),
-                        ("source", row["source"]),
-                    ]
-                ),
-            )
-        )
-
-    for row in document["securities"]:
-        rows.append(
-            _csv_row(
-                section="securities",
-                kind="holding",
-                name=row["symbol"],
-                account=row["account"],
-                currency=row["currency"],
-                quantity=row["quantity"],
-                cost=row["cost"],
-                cost_unit=row["cost_unit"],
-                detail=_detail([("fund", row["fund"])]),
-            )
-        )
-
-    for row in document["securities_lots"]:
-        rows.append(
-            _csv_row(
-                section="securities_lots",
-                kind=row["kind"],
-                name=row["symbol"],
-                account=row["account"],
-                currency=row["currency"],
-                quantity=row["quantity"],
-                cost=row["cost_total"],
-                cost_unit=row["cost_unit"],
-                amount=row["proceeds"],
-                detail=_detail(
-                    [
-                        ("fund", row["fund"]),
-                        ("lot_date", row["lot_date"]),
-                        ("date", row["date"]),
-                        ("fee", row["fee"]),
-                        ("realized", row["realized"]),
-                        ("source", row["source"]),
-                    ]
-                ),
-            )
-        )
-
-    for row in document["securities_realized"]:
-        rows.append(
-            _csv_row(
-                section="securities_realized",
-                kind="realized",
-                name=row["symbol"],
-                account=row["account"],
-                currency=row["currency"],
-                amount=row["amount"],
-                detail=_detail([("fund", row["fund"])]),
-            )
-        )
-
-    for row in document["flow_books"]:
-        rows.append(
-            _csv_row(
-                section="flow_books",
-                kind="flow_book",
-                name=row["subject"],
-                account=row["account"],
-                currency=row["currency"],
-                amount=row["amount"],
-            )
-        )
-
+    for section in _SECTIONS:
+        for raw in document[section.key]:
+            values: dict[str, Any] = {
+                "section": section.key,
+                "kind": section.kind if section.kind is not None else raw.get("kind"),
+            }
+            for field in section.fields:
+                if field.csv is not None:
+                    values[field.csv] = _detail_value(raw[field.name])
+            if section.account_join:
+                values["account"] = "->".join(raw[name] for name in section.account_join)
+            pairs = [
+                (name, _detail_value(raw[name]))
+                for name in section.detail
+                if raw[name] is not None and raw[name] != ""
+            ]
+            if pairs:
+                values["detail"] = _detail(pairs)
+            if section.detail_text:
+                values["detail"] = " | ".join(
+                    str(item) for name in section.detail_text for item in raw[name]
+                )
+            rows.append(_csv_row(**values))
     return rows
 
 

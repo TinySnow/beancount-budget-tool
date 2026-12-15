@@ -133,7 +133,6 @@ python3.12 -m venv .venv
 | `budget-tool tui --config ... --month YYYY-MM` | 打开只读 TUI |
 | `budget-tool export --config ... --month YYYY-MM` | 兼容入口，等同 `report --format json` |
 | `budget-tool opening-template --config ...` | 打印期初拆分模板 |
-| `budget-tool compare ...` | 可选：与历史工具的月度 JSON 做回归对比 |
 
 ### 查流水
 
@@ -288,7 +287,6 @@ src/budget_tool/
 │   ├── mismatches.py   # 用途不一致的资产转移
 │   └── securities.py   # 证券成本批次与已实现盈亏
 ├── export.py           # 文本/JSON/CSV 导出、原子写
-├── compare.py          # 历史 JSON 对比
 ├── tui.py              # 只读终端界面：配置/待审/报告
 ├── ledger.py           # 官方 Beancount 解析适配
 ├── config.py           # config.yml
@@ -309,7 +307,7 @@ src/budget_tool/
 .venv/bin/pytest -q
 ```
 
-测试覆盖标签、期初、工资、消费、退款、负债、流水账户、证券、外币、查询、导出和 TUI；共 189 个用例。
+测试覆盖标签、期初、工资、消费、退款、负债、流水账户、证券、外币、查询、导出和 TUI；共 188 个用例。
 
 也可以构建独立可执行文件：
 

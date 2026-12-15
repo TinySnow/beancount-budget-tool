@@ -82,12 +82,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--group", help="只输出某个根因组（键或中文标签），用于批量修"
     )
 
-    compare = subparsers.add_parser("compare", help="把新工具和 v6 的月度 JSON 做对比")
-    compare.add_argument("--config", required=True, type=Path, help="config.yml 路径")
-    compare.add_argument("--v6-dir", required=True, type=Path, help="v6 JSON 目录，文件名 YYYY-MM.json")
-    compare.add_argument("--from", dest="from_month", required=True, help="起始月份 YYYY-MM")
-    compare.add_argument("--to", dest="to_month", required=True, help="结束月份 YYYY-MM")
-
     export = subparsers.add_parser("export", help="导出报告或待审清单（text/json/csv）")
     export.add_argument("--config", required=True, type=Path, help="config.yml 路径")
     _period_arguments(export, required=False)
@@ -285,8 +279,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "opening-template":
             print(render_opening_template(args.config), end="")
             return EXIT_OK
-        if args.command == "compare":
-            return _run_compare(args)
         if args.command in {"report", "export"}:
             return _run_report_export(args)
         if args.command == "issues":
@@ -305,37 +297,6 @@ def main(argv: list[str] | None = None) -> int:
     except InputError as error:
         print(f"配置错误：{error}", file=sys.stderr)
         return EXIT_INPUT
-
-
-def _run_compare(args: argparse.Namespace) -> int:
-    """可选的历史 JSON 回归对比；不参与日常报告。"""
-
-    from .compare import compare_month
-    from .tui import month_shift
-
-    month = args.from_month
-    results = []
-    while month <= args.to_month:
-        path = args.v6_dir / f"{month}.json"
-        if not path.exists():
-            results.append({"month": month, "status": "missing-v6", "diffs": []})
-        else:
-            results.append(compare_month(args.config, month, path))
-        month = month_shift(month, 1)
-    failed = False
-    for result in results:
-        status = result["status"]
-        if status != "ok":
-            failed = True
-        print(f"{result['month']}  {status}")
-        for diff in result["diffs"][:20]:
-            print(
-                f"  {diff['section']}: {diff['key']}  "
-                f"new={diff['new']} v6={diff['v6']}"
-            )
-        if len(result["diffs"]) > 20:
-            print(f"  ... 还有 {len(result['diffs']) - 20} 条差异")
-    return EXIT_OK if not failed else EXIT_PENDING
 
 
 def _run_query(args: argparse.Namespace) -> int:
