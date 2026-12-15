@@ -1352,4 +1352,6 @@ def _snapshot(config_path: Path) -> dict[str, int]:
 
 
 def run_tui(config_path: Path, month: str | None = None) -> None:
-    BudgetTui(config_path, month).run()
+    # 不启用终端鼠标上报：否则鼠标拖动会被 Textual 当作鼠标事件吃掉，
+    # VS Code 等终端无法选择文本，Cmd+C 只会提示没有选区。
+    BudgetTui(config_path, month).run(mouse=False)

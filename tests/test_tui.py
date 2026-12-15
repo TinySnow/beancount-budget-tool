@@ -537,3 +537,24 @@ def test_tui_pending_screen_hints_and_detail(tmp_path: Path) -> None:
             assert "Enter 完整建议" in app._hints_text
 
     asyncio.run(scenario())
+
+
+def test_run_tui_disables_mouse_capture_for_terminal_selection(monkeypatch, tmp_path) -> None:
+    """TUI 必须让终端自己处理拖选，否则 VS Code 的 Cmd+C 永远没有选区。"""
+
+    from budget_tool import tui
+
+    calls = {}
+
+    class FakeApp:
+        def __init__(self, config_path, month=None) -> None:
+            calls["init"] = (config_path, month)
+
+        def run(self, **kwargs) -> None:
+            calls["run"] = kwargs
+
+    monkeypatch.setattr(tui, "BudgetTui", FakeApp)
+    config = tmp_path / "config.yml"
+    tui.run_tui(config, "2026-03")
+    assert calls["init"] == (config, "2026-03")
+    assert calls["run"] == {"mouse": False}
