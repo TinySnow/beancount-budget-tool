@@ -19,7 +19,7 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.widgets import Footer, Header, Input, Static
+from textual.widgets import Header, Input, Static
 
 from .audit import (
     certified_text,
@@ -463,7 +463,6 @@ class BudgetTui(App):
         # 底部固定提示栏：每个界面都写明当前可用按键，不靠用户猜。
         yield Static("", id="hints", markup=False)
         yield Input(placeholder="预算科目，例如 生活费；回车查询，Esc 返回", id="action-input")
-        yield Footer()
 
     def on_mount(self) -> None:
         self._snapshot = _snapshot(self.config_path)
@@ -715,10 +714,13 @@ class BudgetTui(App):
             order_text = "正序" if self._query_order == "asc" else "倒序"
             return (
                 f"o 切换正序/倒序（当前 {order_text}） · f 再查一个科目 · "
-                "Esc 返回 · h 全部按键"
+                "Esc 返回 · h 全部按键 · q 退出"
             )
         if self._show_config:
-            return "s 或 Esc 关闭配置 · p 待审/报告 · f 查流水 · h 全部按键 · q 退出"
+            return (
+                "s 或 Esc 关闭配置 · p 待审/报告 · f 查流水 · v 区间 · "
+                "r 重算 · h 全部按键 · q 退出"
+            )
         if self._show_pending and self._analysis is not None:
             items = self._pending_items()
             if self._pending_detail:
@@ -729,14 +731,15 @@ class BudgetTui(App):
             position = f"（{self._pending_index + 1}/{len(items)}）" if items else ""
             return (
                 f"↑/↓ 选择{position} · Enter 完整建议 · t 筛选根因 · "
-                "f 查流水 · e 导出待审 · p 报告 · s 配置 · v 区间 · h 全部按键"
+                "f 查流水 · e 导出待审 · p 报告 · s 配置 · v 区间 · "
+                "r 重算 · h 全部按键 · q 退出"
             )
         if self._show_range:
             total = len(self._sections)
             position = f"（{self._section_index + 1}/{total}）" if total else ""
             return (
                 f"←/→ 分区{position} · v 重选区间 · Esc 返回月报/周期 · "
-                "p 待审 · e 导出 · f 查流水 · h 全部按键"
+                "p 待审 · e 导出 · f 查流水 · r 重算 · h 全部按键 · q 退出"
             )
         total = len(self._sections)
         position = (
@@ -744,7 +747,7 @@ class BudgetTui(App):
         )
         return (
             f"←/→ 分区{position} · [/] 周期 · g 跳日期 · v 区间 · p 待审 · "
-            "e 导出 · f 查流水 · s 配置 · c 周期模式 · h 全部按键"
+            "e 导出 · f 查流水 · s 配置 · c 周期模式 · r 重算 · h 全部按键 · q 退出"
         )
 
     def _salary_period_text(self) -> str:
