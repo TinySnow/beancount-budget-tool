@@ -39,6 +39,17 @@ def _period_arguments(parser: argparse.ArgumentParser, *, required: bool) -> Non
     group.add_argument("--cycle", help="发薪周期起点，格式 YYYY-MM-DD")
 
 
+def _range_arguments(parser: argparse.ArgumentParser) -> None:
+    """给子命令加任意起止日期的区间报告参数。"""
+
+    parser.add_argument(
+        "--from", dest="range_from", help="区间起点，YYYY-MM 或 YYYY-MM-DD"
+    )
+    parser.add_argument(
+        "--to", dest="range_to", help="区间终点，YYYY-MM 或 YYYY-MM-DD"
+    )
+
+
 def _format_arguments(parser: argparse.ArgumentParser, *, default: str) -> None:
     parser.add_argument("--format", choices=("text", "json", "csv"), default=default)
     parser.add_argument("--output", type=Path, help="导出文件路径；不写则打印到标准输出")
@@ -48,9 +59,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="budget-tool", description="Beancount 预算核对工具")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    report = subparsers.add_parser("report", help="输出月报、发薪周期报告或待审清单")
+    report = subparsers.add_parser("report", help="输出月报、发薪周期报告、区间报告或待审清单")
     report.add_argument("--config", required=True, type=Path, help="config.yml 路径")
-    _period_arguments(report, required=True)
+    _period_arguments(report, required=False)
+    _range_arguments(report)
     _format_arguments(report, default="text")
     report.add_argument(
         "--pending",
@@ -61,9 +73,10 @@ def build_parser() -> argparse.ArgumentParser:
     template = subparsers.add_parser("opening-template", help="打印期初拆分模板，不写文件")
     template.add_argument("--config", required=True, type=Path, help="config.yml 路径")
 
-    issues = subparsers.add_parser("issues", help="输出某月或某发薪周期的待审清单")
+    issues = subparsers.add_parser("issues", help="输出某月、某发薪周期或某区间的待审清单")
     issues.add_argument("--config", required=True, type=Path, help="config.yml 路径")
     _period_arguments(issues, required=False)
+    _range_arguments(issues)
     _format_arguments(issues, default="text")
     issues.add_argument(
         "--group", help="只输出某个根因组（键或中文标签），用于批量修"
@@ -77,7 +90,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     export = subparsers.add_parser("export", help="导出报告或待审清单（text/json/csv）")
     export.add_argument("--config", required=True, type=Path, help="config.yml 路径")
-    _period_arguments(export, required=True)
+    _period_arguments(export, required=False)
+    _range_arguments(export)
     _format_arguments(export, default="json")
     export.add_argument(
         "--pending",
@@ -149,15 +163,36 @@ def _print_exported(text: str, path: Path | None) -> None:
         print(f"已导出：{path}")
 
 
+def _compute_from_args(args: argparse.Namespace, *, collect_all: bool = False):
+    """按命令行参数选择月度、发薪周期或区间计算；参数冲突立即报错。"""
+
+    has_range = args.range_from is not None or args.range_to is not None
+    has_period = args.month is not None or args.cycle is not None
+    if has_range:
+        if args.range_from is None or args.range_to is None:
+            raise InputError("`--from` 和 `--to` 必须同时提供")
+        if has_period:
+            raise InputError("`--month`/`--cycle` 与 `--from`/`--to` 只能选一组")
+        return compute(
+            args.config,
+            range_start=args.range_from,
+            range_end=args.range_to,
+            collect_all=collect_all,
+        )
+    if not has_period:
+        raise InputError("必须提供 --month、--cycle 或 --from/--to")
+    return compute(
+        args.config, args.month, args.cycle, collect_all=collect_all
+    )
+
+
 def _run_report_export(args: argparse.Namespace) -> int:
     """report / export 共用的导出逻辑。"""
 
-    analysis = compute(args.config, args.month, args.cycle)
+    analysis = _compute_from_args(args)
     if analysis.status == "pending":
         # 报告一旦待审就不输出数字；此时补一次全量巡检，尽量列出所有待审项。
-        analysis = compute(
-            args.config, args.month, args.cycle, collect_all=True
-        )
+        analysis = _compute_from_args(args, collect_all=True)
     if args.pending:
         # `--pending` 在任何格式下都只导出待审清单，不混入报告数字。
         text = export_text(analysis, "issues", args.format)
@@ -187,10 +222,14 @@ def _run_report_export(args: argparse.Namespace) -> int:
 def _run_issues(args: argparse.Namespace) -> int:
     """`issues` 子命令：支持按根因筛选和三种导出格式。"""
 
-    month = args.month
-    if month is None and args.cycle is None:
-        month = current_month()
-    analysis = compute(args.config, month, args.cycle, collect_all=True)
+    if (
+        args.month is None
+        and args.cycle is None
+        and args.range_from is None
+        and args.range_to is None
+    ):
+        args.month = current_month()
+    analysis = _compute_from_args(args, collect_all=True)
 
     # `--group` 同时接受根因键（purpose/slice/...）和中文标签。
     group_key: str | None = None

@@ -437,6 +437,19 @@ def report_document(analysis: Analysis) -> dict:
                 key=lambda item: (item.month, item.currency, item.subject),
             )
         ],
+        "range_movements": [
+            {
+                "subject": row.subject,
+                "currency": row.currency,
+                "opening": _amount(row.opening),
+                "net_allocation": _amount(row.net_allocation),
+                "closing": _amount(row.closing),
+            }
+            for row in sorted(
+                analysis.range_movements,
+                key=lambda item: (item.currency, item.subject),
+            )
+        ],
         "balances": [
             {
                 "account": row.account,
@@ -748,6 +761,19 @@ def _report_rows(document: dict) -> list[list[str]]:
                 detail=_detail(
                     [("month", row["month"]), ("status", row["status"])]
                 ),
+            )
+        )
+
+    for row in document["range_movements"]:
+        rows.append(
+            _csv_row(
+                section="range_movements",
+                kind="range",
+                name=row["subject"],
+                currency=row["currency"],
+                net_allocation=row["net_allocation"],
+                balance=row["closing"],
+                amount=row["opening"],
             )
         )
 

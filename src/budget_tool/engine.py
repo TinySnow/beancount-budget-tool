@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from .chronology import order_same_day
-from .allocation import _allocation_rows, _debs_cash, _limit_rows
+from .allocation import _allocation_rows, _debs_cash, _limit_rows, _subject_totals
 from .config import load_config
 from .diagnostics import (
     _account_declaration_issues,
@@ -40,6 +40,7 @@ from .model import (
     FlowBookRow,
     Issue,
     LimitRow,
+    RangeMovementRow,
     SecurityHoldingRow,
     SecurityLotEvent,
     SecurityRealizedRow,
@@ -238,10 +239,37 @@ def _next_month_start(day: date) -> date:
     return date(day.year, day.month + 1, 1)
 
 
+def _range_bound(value: str, *, is_end: bool) -> date:
+    """解析区间端点：YYYY-MM 按月初/月末展开，YYYY-MM-DD 精确。"""
+
+    text = value.strip()
+    try:
+        if len(text) == 7:
+            year, month = (int(part) for part in text.split("-", 1))
+            if is_end:
+                return date(year, month, monthrange(year, month)[1])
+            return date(year, month, 1)
+        if len(text) == 10:
+            return date.fromisoformat(text)
+    except (ValueError, TypeError) as exc:
+        raise InputError("区间端点必须是 YYYY-MM 或 YYYY-MM-DD") from exc
+    raise InputError("区间端点必须是 YYYY-MM 或 YYYY-MM-DD")
+
+
+def _range_bounds(start_text: str, end_text: str) -> tuple[date, date]:
+    start = _range_bound(start_text, is_end=False)
+    end = _range_bound(end_text, is_end=True)
+    if start > end:
+        raise InputError("区间起点不能晚于终点")
+    return start, end
+
+
 def compute(
     config_path: Path,
     month: str | None = None,
     cycle_start: str | None = None,
+    range_start: str | None = None,
+    range_end: str | None = None,
     *,
     as_of_date: str | None = None,
     collect_all: bool = False,
@@ -257,6 +285,9 @@ def compute(
     `as_of_date` 把统计截止日提前到指定日期，用于「任意日期快照」和跨期
     查询。程序只会读到该日期为止的账本，绝不会用未来交易回填；日期晚于
     今天时按今天处理，避免看到不存在的数据。
+
+    `range_start` / `range_end` 用于任意起止日期的区间报告（支持 YYYY-MM 或
+    YYYY-MM-DD），与 month/cycle 互斥；区间报告不套用月度/周期限额与增值目标。
     """
 
     config = load_config(Path(config_path))
@@ -268,7 +299,29 @@ def compute(
         except ValueError as exc:
             raise InputError("`--date` 必须是 YYYY-MM-DD") from exc
 
-    if cycle_start is not None:
+    if range_start is not None or range_end is not None:
+        if range_start is None or range_end is None:
+            raise InputError("区间报告必须同时提供 --from 和 --to")
+        if month is not None or cycle_start is not None:
+            raise InputError("--from/--to 与 --month/--cycle 只能选一组")
+        start, end = _range_bounds(range_start, range_end)
+        if end < config.cutover:
+            raise InputError("区间结束日早于起算日", f"{range_end} < {config.cutover}")
+        # 起算日之前只用于期初，区间报告从起算日开始。
+        if start < config.cutover:
+            start = config.cutover
+        today = date.today()
+        if start > today:
+            raise InputError("这个区间还没有开始")
+        as_of = min(end, today)
+        if requested_as_of is not None:
+            if requested_as_of < start:
+                raise InputError("统计截止日不能早于区间起点", f"{as_of_date} < {start}")
+            as_of = min(requested_as_of, end, today)
+        mode = "range"
+        cap = None
+        period_end = end
+    elif cycle_start is not None:
         try:
             start = date.fromisoformat(cycle_start)
         except ValueError as exc:
@@ -363,10 +416,15 @@ def compute(
             window_end = min(month_end, as_of)
             month_windows.append((cursor, window_start, window_end))
             cursor = _next_month_start(cursor)
-    else:
+    elif mode == "month":
         month_windows = [(start, start, as_of)]
+    else:
+        # 区间报告不做按月 allocation 目标考核；但仍需要区间起点的余额快照。
+        month_windows = []
 
     boundaries: set[date] = {window_start for _month, window_start, _end in month_windows}
+    if mode == "range":
+        boundaries.add(start)
     for _month, _window_start, window_end in month_windows:
         if window_end < as_of:
             boundaries.add(_next_month_start(window_end))
@@ -636,6 +694,32 @@ def compute(
             return _pending(config, plan, start, period_end, as_of, limit_issues, mode)
         cap_info = CapInfo(start=cap.start, end=cap.end)
 
+    range_movements: tuple[RangeMovementRow, ...] = ()
+    if mode == "range":
+        start_balances = snapshots.get(start)
+        if start_balances is None:
+            raise RuntimeError(f"内部错误：缺少区间起点 {start} 的余额快照")
+        start_totals = _subject_totals(start_balances, config.currency)
+        end_totals = _subject_totals(balances, config.currency)
+        adjustments: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+        for day, subject, currency, amount in allocation_events:
+            if start <= day <= as_of:
+                adjustments[(subject, currency)] += amount
+        range_movements = tuple(
+            RangeMovementRow(
+                subject=subject,
+                currency=config.currency,
+                opening=start_totals.get(subject, Decimal("0")),
+                closing=end_totals.get(subject, Decimal("0")),
+                net_allocation=(
+                    end_totals.get(subject, Decimal("0"))
+                    - start_totals.get(subject, Decimal("0"))
+                    + adjustments.get((subject, config.currency), Decimal("0"))
+                ),
+            )
+            for subject in sorted(set(start_totals) | set(end_totals))
+        )
+
     return Analysis(
         status="certified",
         config=config,
@@ -665,4 +749,5 @@ def compute(
         mode=mode,
         warnings=tuple(w for w in warnings if start <= w.date <= as_of),
         securities_lots=tuple(state.security_events),
+        range_movements=range_movements,
     )

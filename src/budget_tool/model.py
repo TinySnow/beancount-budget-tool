@@ -314,6 +314,17 @@ class Issue:
 
 
 @dataclass(frozen=True)
+class RangeMovementRow:
+    """区间报告里一个用途的期初、区间净划拨和期末余额。"""
+
+    subject: str
+    currency: str
+    opening: Decimal
+    closing: Decimal
+    net_allocation: Decimal
+
+
+@dataclass(frozen=True)
 class BalanceWarning:
     """交易把某个用途余额花成负数时的报告警告。
 
@@ -370,3 +381,4 @@ class Analysis:
     mode: str = "month"
     warnings: tuple[BalanceWarning, ...] = ()
     securities_lots: tuple[SecurityLotEvent, ...] = ()
+    range_movements: tuple[RangeMovementRow, ...] = ()

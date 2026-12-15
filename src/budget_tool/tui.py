@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import re
 from calendar import monthrange
 from datetime import date
 from pathlib import Path
@@ -125,6 +126,58 @@ def parse_jump(text: str) -> tuple[str, date | None]:
     except (ValueError, TypeError) as exc:
         raise InputError(f"无法识别的日期：{value}（用 YYYY-MM 或 YYYY-MM-DD）") from exc
     raise InputError(f"无法识别的日期：{value}（用 YYYY-MM 或 YYYY-MM-DD）")
+
+
+def _range_token(value: str, *, is_end: bool) -> date:
+    """解析一个区间端点：YYYY-MM / YYYY-MM-DD，也接受 23.7 这种简写。"""
+
+    text = value.strip()
+    match = re.fullmatch(r"(\d{2,4})[-.](\d{1,2})(?:[-.](\d{1,2}))?", text)
+    if not match:
+        raise InputError(f"无法识别的区间端点：{value}（用 YYYY-MM 或 YYYY-MM-DD）")
+    year = int(match.group(1))
+    if year < 100:
+        year += 2000
+    try:
+        if match.group(3) is not None:
+            return date(year, int(match.group(2)), int(match.group(3)))
+        if is_end:
+            return date(year, int(match.group(2)), monthrange(year, int(match.group(2)))[1])
+        return date(year, int(match.group(2)), 1)
+    except ValueError as exc:
+        raise InputError(f"无效的区间端点：{value}") from exc
+
+
+def parse_range_input(text: str) -> tuple[date, date]:
+    """解析 TUI 区间输入，返回起止日期（终点按末月最后一天展开）。"""
+
+    value = text.strip()
+    if not value:
+        raise InputError("请输入区间，例如 2023-07 2026-12")
+    parts = [
+        part
+        for part in re.split(r"\s+|\s*[~～至到]\s*|\s*\.\.\s*", value)
+        if part
+    ]
+    if len(parts) == 2:
+        start, end = _range_token(parts[0], is_end=False), _range_token(parts[1], is_end=True)
+    else:
+        # 兼容 23.7-26.12、2023-07-2026-12 这种省略空格的简写。
+        dot = re.fullmatch(
+            r"(\d{2,4})[.](\d{1,2})\s*[-~～—–至到]\s*(\d{2,4})[.](\d{1,2})", value
+        )
+        month = re.fullmatch(r"(\d{4}-\d{2})\s*[-~～—–至到]\s*(\d{4}-\d{2})", value)
+        if dot:
+            start = _range_token(f"{dot.group(1)}.{dot.group(2)}", is_end=False)
+            end = _range_token(f"{dot.group(3)}.{dot.group(4)}", is_end=True)
+        elif month:
+            start = _range_token(month.group(1), is_end=False)
+            end = _range_token(month.group(2), is_end=True)
+        else:
+            raise InputError("区间格式不对：用 2023-07 2026-12 或 2023-07-01~2026-12-31")
+    if start > end:
+        raise InputError("区间起点不能晚于终点")
+    return start, end
 
 
 def render_config_summary(config) -> str:
@@ -356,6 +409,7 @@ class BudgetTui(App):
         Binding("o", "toggle_order", "流水正序/倒序", show=False),
         Binding("e", "export", "导出", show=False),
         Binding("g", "goto_date", "跳转月份/日期", show=False),
+        Binding("v", "toggle_range", "区间汇总", show=False),
         Binding("escape", "close_overlay", "返回/取消输入", show=False),
         Binding("enter", "open_detail", "查看/收起建议", show=False),
         Binding("left", "prev_section", "上一个报告分区", show=False),
@@ -391,6 +445,9 @@ class BudgetTui(App):
         self._input_mode: str | None = None
         self._show_query = False
         self._show_help = False
+        self._show_range = False
+        self._range_start: date | None = None
+        self._range_end: date | None = None
         self._query_text = ""
         self._query_subject = ""
         self._query_order = "desc"
@@ -461,12 +518,20 @@ class BudgetTui(App):
                 return
 
         try:
-            analysis = compute(
-                self.config_path,
-                None if self._salary_cycle else self.month,
-                cycle_start.isoformat() if cycle_start is not None else None,
-                collect_all=True,
-            )
+            if self._show_range and self._range_start is not None and self._range_end is not None:
+                analysis = compute(
+                    self.config_path,
+                    range_start=self._range_start.isoformat(),
+                    range_end=self._range_end.isoformat(),
+                    collect_all=True,
+                )
+            else:
+                analysis = compute(
+                    self.config_path,
+                    None if self._salary_cycle else self.month,
+                    cycle_start.isoformat() if cycle_start is not None else None,
+                    collect_all=True,
+                )
         except InputError as error:
             self._report = f"配置错误：{error}"
             self._pending = "修好配置后自动重算。"
@@ -573,14 +638,15 @@ class BudgetTui(App):
             body_class = "view-pending"
         elif self._sections:
             section_title, text = self._sections[self._section_index]
+            prefix = "区间报告" if self._show_range else "报告"
             view = (
-                f"报告 · {section_title}"
+                f"{prefix} · {section_title}"
                 f"（{self._section_index + 1}/{len(self._sections)}）"
             )
             body_class = _section_class(section_title)
         else:
             text = self._report
-            view = "报告"
+            view = "区间报告" if self._show_range else "报告"
         if self._message:
             text = f"{self._message}\n\n{text}"
             self._message = ""
@@ -591,21 +657,42 @@ class BudgetTui(App):
         self._hints_text = self._hints_for_current_view()
         hints = self.query_one("#hints", Static)
         hints.update(self._hints_text)
-        mode = "工资周期" if self._salary_cycle else "自然月"
-        if self._salary_cycle:
-            period_text = self._salary_period_text()
+        if self._show_range:
+            mode = "区间"
+            period_text = self._range_period_text()
         else:
-            period_text = self.month
+            mode = "工资周期" if self._salary_cycle else "自然月"
+            if self._salary_cycle:
+                period_text = self._salary_period_text()
+            else:
+                period_text = self.month
         self.sub_title = f"{period_text} · {mode} · {self._status or '载入中'} · {view}"
+
+    def _range_period_text(self) -> str:
+        """区间视图的副标题：显示实际生效的起止和统计截止日。"""
+
+        if self._analysis is not None and self._analysis.mode == "range":
+            return (
+                f"{self._analysis.period_start:%Y-%m-%d} ~ "
+                f"{self._analysis.period_end:%Y-%m-%d}"
+                f"（截止 {self._analysis.as_of:%Y-%m-%d}）"
+            )
+        if self._range_start and self._range_end:
+            return f"{self._range_start:%Y-%m-%d} ~ {self._range_end:%Y-%m-%d}"
+        return "区间"
 
     def _context_label(self) -> str:
         """帮助页顶部的当前状态摘要。"""
 
-        mode = "工资周期" if self._salary_cycle else "自然月"
-        if self._salary_cycle:
-            period_text = self._salary_period_text()
+        if self._show_range:
+            mode = "区间"
+            period_text = self._range_period_text()
         else:
-            period_text = self.month
+            mode = "工资周期" if self._salary_cycle else "自然月"
+            if self._salary_cycle:
+                period_text = self._salary_period_text()
+            else:
+                period_text = self.month
         if self._show_query:
             place = f"流水 · {self._query_subject}"
         elif self._show_pending:
@@ -642,15 +729,22 @@ class BudgetTui(App):
             position = f"（{self._pending_index + 1}/{len(items)}）" if items else ""
             return (
                 f"↑/↓ 选择{position} · Enter 完整建议 · t 筛选根因 · "
-                "f 查流水 · e 导出待审 · p 报告 · s 配置 · h 全部按键"
+                "f 查流水 · e 导出待审 · p 报告 · s 配置 · v 区间 · h 全部按键"
+            )
+        if self._show_range:
+            total = len(self._sections)
+            position = f"（{self._section_index + 1}/{total}）" if total else ""
+            return (
+                f"←/→ 分区{position} · v 重选区间 · Esc 返回月报/周期 · "
+                "p 待审 · e 导出 · f 查流水 · h 全部按键"
             )
         total = len(self._sections)
         position = (
             f"（{self._section_index + 1}/{total}）" if total else ""
         )
         return (
-            f"←/→ 分区{position} · [/] 周期 · g 跳日期 · p 待审 · e 导出 · "
-            "f 查流水 · s 配置 · c 周期模式 · h 全部按键"
+            f"←/→ 分区{position} · [/] 周期 · g 跳日期 · v 区间 · p 待审 · "
+            "e 导出 · f 查流水 · s 配置 · c 周期模式 · h 全部按键"
         )
 
     def _salary_period_text(self) -> str:
@@ -719,6 +813,11 @@ class BudgetTui(App):
         if self._show_config:
             self._show_config = False
             self._update_view()
+            return
+        if self._show_range:
+            self._show_range = False
+            self._show_pending = False
+            self.refresh_view()
 
     def action_open_detail(self) -> None:
         if self._show_help:
@@ -777,6 +876,7 @@ class BudgetTui(App):
 
     def action_prev_period(self) -> None:
         self._show_help = False
+        self._show_range = False
         if self._salary_cycle:
             self._jump_cycle(-1)
         else:
@@ -786,6 +886,7 @@ class BudgetTui(App):
 
     def action_next_period(self) -> None:
         self._show_help = False
+        self._show_range = False
         if self._salary_cycle:
             self._jump_cycle(1)
         else:
@@ -819,13 +920,23 @@ class BudgetTui(App):
 
     def action_toggle_cycle(self) -> None:
         self._show_help = False
+        self._show_range = False
         self._salary_cycle = not self._salary_cycle
         if self._salary_cycle:
             self._reference_date = month_last_day(self.month)
         self.refresh_view()
 
+    def action_toggle_range(self) -> None:
+        """打开区间输入；输入起止后可查看跨月/跨周期的总体情况。"""
+
+        self._show_help = False
+        self._open_input(
+            "range", "区间起止，例如 2023-07 2026-12 或 2023-07-01~2026-12-31"
+        )
+
     def action_goto_date(self) -> None:
         self._show_help = False
+        self._show_range = False
         self._open_input("date", "输入月份 YYYY-MM 或日期 YYYY-MM-DD，回车跳转")
 
     def action_reload(self) -> None:
@@ -938,6 +1049,21 @@ class BudgetTui(App):
         self.query_one("#main-pane").focus()
         if mode == "flow":
             self._run_query(text)
+        elif mode == "range":
+            try:
+                start, end = parse_range_input(text)
+            except (InputError, ValueError) as error:
+                self._set_message(f"区间错误：{error}")
+                return
+            self._range_start = start
+            self._range_end = end
+            self._show_range = True
+            self._show_query = False
+            self._show_pending = False
+            self.refresh_view()
+            self._set_message(
+                f"区间：{start:%Y-%m-%d} ~ {end:%Y-%m-%d}"
+            )
         elif mode == "date":
             try:
                 month, exact = parse_jump(text)

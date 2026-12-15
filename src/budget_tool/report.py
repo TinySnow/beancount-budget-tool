@@ -65,6 +65,7 @@ def _render_pending(analysis: Analysis) -> str:
 
 def _render_report(analysis: Analysis) -> str:
     config = analysis.config
+    period_word = "区间" if analysis.mode == "range" else "本期"
     if analysis.mode == "salary":
         end_text = (
             f"{analysis.period_end:%Y-%m-%d}"
@@ -75,13 +76,20 @@ def _render_report(analysis: Analysis) -> str:
             f"{analysis.period_start:%Y-%m-%d} ~ {end_text} 发薪周期报告"
             f"（统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
         )
+    elif analysis.mode == "range":
+        header = (
+            f"{analysis.period_start:%Y-%m-%d} ~ {analysis.period_end:%Y-%m-%d} 区间报告"
+            f"（统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
+        )
     else:
         header = (
             f"{analysis.period_start:%Y-%m} 预算报告"
             f"（自然月 {analysis.period_start:%Y-%m-%d} ~ {analysis.period_end:%Y-%m-%d}，"
             f"统计截止 {analysis.as_of:%Y-%m-%d}，{config.currency}）"
         )
-    if analysis.cap is None:
+    if analysis.mode == "range":
+        cap_text = "不适用（区间报告不按月度或发薪周期考核）"
+    elif analysis.cap is None:
         cap_text = "未开始"
     elif analysis.cap.end is None:
         cap_text = f"{analysis.cap.start:%Y-%m-%d} ~ 未结束（统计到 {analysis.as_of:%Y-%m-%d}）"
@@ -113,107 +121,129 @@ def _render_report(analysis: Analysis) -> str:
             f"  负债余额（{currency}）：{_money(debt_total)}",
             f"  证券持仓成本（{currency}）：{_money(security_total)}",
             f"  流水账面（{currency}）：{_money(flow_total)}",
-            f"  本期收入（{currency}）：{_money(income_total)}",
-            f"  本期消费（{currency}）：{_money(expense_total)}",
+            f"  {period_word}收入（{currency}）：{_money(income_total)}",
+            f"  {period_word}消费（{currency}）：{_money(expense_total)}",
             f"  收支净额（{currency}）：{_money(income_total - expense_total)}",
             f"  警告：{warning_count} 项",
             "",
         ]
     )
 
-    if analysis.cap is None:
-        lines.append("【限额目标】")
-        lines.append("  周期未开始（budget.yml 里还没有 YYYY-MM-DD 周期键）")
-    else:
-        end_text = (
-            f"{analysis.cap.end:%Y-%m-%d}"
-            if analysis.cap.end is not None
-            else "未结束"
-        )
-        lines.append("【限额目标】")
+    if analysis.mode == "range":
+        lines.append("【区间用途变动】")
+        movement_rows = [
+            (
+                row.subject,
+                _money(row.opening),
+                _money(row.net_allocation),
+                _money(row.closing),
+            )
+            for row in analysis.range_movements
+        ]
+        if movement_rows:
+            lines.extend(
+                _table(("用途", "期初余额", "区间净划拨", "期末余额"), movement_rows)
+            )
+        else:
+            lines.append("  （无）")
         lines.append(
-            f"  限额周期：{analysis.cap.start:%Y-%m-%d} ~ {end_text}"
-            f"（统计到 {analysis.as_of:%Y-%m-%d}）"
+            "  注：区间净划拨与月度增值目标同口径：收入分配和用途间划拨计入，"
+            "消费/退款等调整不计入；区间报告不套用月度或发薪周期限额。"
         )
-        if analysis.limits:
-            limit_rows = [
-                (
-                    row.subject,
-                    "—" if row.plan is None else _money(row.plan),
-                    _money(row.carryover),
-                    _money(row.spent),
-                    "—" if row.theoretical is None else _money(row.theoretical),
-                    _money(row.actual),
-                    "—" if row.max_spendable is None else _money(row.max_spendable),
-                    row.status,
-                )
-                for row in analysis.limits
-            ]
-            lines.extend(
-                _table(
-                    ("科目", "计划上限", "结转", "本期已花", "理论剩余", "实际剩余", "最多可花", "状态"),
-                    limit_rows,
-                )
-            )
-            notes = []
-            for row in analysis.limits:
-                if row.overspend:
-                    notes.append(f"超支：{row.subject} {_money(row.overspend)}")
-                if row.cash_shortfall:
-                    notes.append(f"现金缺口：{row.subject} {_money(row.cash_shortfall)}")
-            if notes:
-                lines.append("  " + "；".join(notes))
-        else:
-            lines.append("  （没有设上限的科目）")
-
-    allocation_title = (
-        "【增值目标（按自然月拆行）】"
-        if analysis.mode == "salary"
-        else "【增值目标（自然月）】"
-    )
-    lines.extend(["", allocation_title])
-    if analysis.allocations:
-        if analysis.mode == "salary":
-            allocation_rows = [
-                (
-                    row.month,
-                    row.subject,
-                    "—" if row.plan is None else _money(row.plan),
-                    _money(row.actual),
-                    "—" if row.difference is None else _money(row.difference),
-                    _money(row.balance),
-                    row.status,
-                )
-                for row in analysis.allocations
-            ]
-            lines.extend(
-                _table(
-                    ("月份", "用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
-                    allocation_rows,
-                )
-            )
-        else:
-            allocation_rows = [
-                (
-                    row.subject,
-                    "—" if row.plan is None else _money(row.plan),
-                    _money(row.actual),
-                    "—" if row.difference is None else _money(row.difference),
-                    _money(row.balance),
-                    row.status,
-                )
-                for row in analysis.allocations
-            ]
-            lines.extend(
-                _table(
-                    ("用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
-                    allocation_rows,
-                )
-            )
     else:
-        lines.append("  （没有设增值目标的科目）")
+        if analysis.cap is None:
+            lines.append("【限额目标】")
+            lines.append("  周期未开始（budget.yml 里还没有 YYYY-MM-DD 周期键）")
+        else:
+            end_text = (
+                f"{analysis.cap.end:%Y-%m-%d}"
+                if analysis.cap.end is not None
+                else "未结束"
+            )
+            lines.append("【限额目标】")
+            lines.append(
+                f"  限额周期：{analysis.cap.start:%Y-%m-%d} ~ {end_text}"
+                f"（统计到 {analysis.as_of:%Y-%m-%d}）"
+            )
+            if analysis.limits:
+                limit_rows = [
+                    (
+                        row.subject,
+                        "—" if row.plan is None else _money(row.plan),
+                        _money(row.carryover),
+                        _money(row.spent),
+                        "—" if row.theoretical is None else _money(row.theoretical),
+                        _money(row.actual),
+                        "—" if row.max_spendable is None else _money(row.max_spendable),
+                        row.status,
+                    )
+                    for row in analysis.limits
+                ]
+                lines.extend(
+                    _table(
+                        ("科目", "计划上限", "结转", "本期已花", "理论剩余", "实际剩余", "最多可花", "状态"),
+                        limit_rows,
+                    )
+                )
+                notes = []
+                for row in analysis.limits:
+                    if row.overspend:
+                        notes.append(f"超支：{row.subject} {_money(row.overspend)}")
+                    if row.cash_shortfall:
+                        notes.append(f"现金缺口：{row.subject} {_money(row.cash_shortfall)}")
+                if notes:
+                    lines.append("  " + "；".join(notes))
+            else:
+                lines.append("  （没有设上限的科目）")
 
-    lines.extend(["", "【本期流量汇总】"])
+        allocation_title = (
+            "【增值目标（按自然月拆行）】"
+            if analysis.mode == "salary"
+            else "【增值目标（自然月）】"
+        )
+        lines.extend(["", allocation_title])
+        if analysis.allocations:
+            if analysis.mode == "salary":
+                allocation_rows = [
+                    (
+                        row.month,
+                        row.subject,
+                        "—" if row.plan is None else _money(row.plan),
+                        _money(row.actual),
+                        "—" if row.difference is None else _money(row.difference),
+                        _money(row.balance),
+                        row.status,
+                    )
+                    for row in analysis.allocations
+                ]
+                lines.extend(
+                    _table(
+                        ("月份", "用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
+                        allocation_rows,
+                    )
+                )
+            else:
+                allocation_rows = [
+                    (
+                        row.subject,
+                        "—" if row.plan is None else _money(row.plan),
+                        _money(row.actual),
+                        "—" if row.difference is None else _money(row.difference),
+                        _money(row.balance),
+                        row.status,
+                    )
+                    for row in analysis.allocations
+                ]
+                lines.extend(
+                    _table(
+                        ("用途", "计划净划拨", "实际净划拨", "差额", "期末余额", "状态"),
+                        allocation_rows,
+                    )
+                )
+        else:
+            lines.append("  （没有设增值目标的科目）")
+
+    lines.extend(["", f"【{period_word}流量汇总】"])
     event_labels = {
         "income": "收入",
         "expense": "消费",
@@ -237,7 +267,7 @@ def _render_report(analysis: Analysis) -> str:
         else ["  （无）"]
     )
 
-    lines.extend(["", "【本期流量】"])
+    lines.extend(["", f"【{period_word}流量】"])
     event_labels = {
         "income": "收入",
         "income_default": "默认收入",
@@ -455,7 +485,7 @@ def _render_report(analysis: Analysis) -> str:
             for account, subject, currency in flow_keys
         ]
         lines.extend(
-            _table(("账户", "币种", "用途", "累计账面", "本期申购", "本期赎回"), flow_rows)
+            _table(("账户", "币种", "用途", "累计账面", f"{period_word}申购", f"{period_word}赎回"), flow_rows)
         )
         if any(
             flow_books.get(key, Decimal("0")) < 0
@@ -499,11 +529,12 @@ def _render_report(analysis: Analysis) -> str:
         else ["  （无）"]
     )
 
-    income_title = (
-        "【本期收入（发薪周期）】"
-        if analysis.mode == "salary"
-        else "【本期收入（自然月）】"
-    )
+    if analysis.mode == "range":
+        income_title = "【区间收入】"
+    elif analysis.mode == "salary":
+        income_title = "【本期收入（发薪周期）】"
+    else:
+        income_title = "【本期收入（自然月）】"
     income_by: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     for event in analysis.events:
         if event.kind == "income" and analysis.period_start <= event.date <= analysis.as_of:
@@ -520,11 +551,12 @@ def _render_report(analysis: Analysis) -> str:
         else ["  （无）"]
     )
 
-    expense_title = (
-        "【本期消费（发薪周期）】"
-        if analysis.mode == "salary"
-        else "【本期消费（自然月）】"
-    )
+    if analysis.mode == "range":
+        expense_title = "【区间消费】"
+    elif analysis.mode == "salary":
+        expense_title = "【本期消费（发薪周期）】"
+    else:
+        expense_title = "【本期消费（自然月）】"
     lines.extend(["", expense_title])
     expense_totals: dict[str, Decimal] = defaultdict(Decimal)
     for row in analysis.expenses:
@@ -565,7 +597,7 @@ def _render_report(analysis: Analysis) -> str:
     lines.extend(
         [
             "",
-            "【本期负债】",
+            f"【{period_word}负债】",
             f"  借入：{_money(analysis.debt_borrowed)} {config.currency}",
             f"  还债：{_money(analysis.debt_repaid)} {config.currency}",
         ]
@@ -601,8 +633,8 @@ def _render_report(analysis: Analysis) -> str:
             f"  默认支出用途：{config.expense_purpose}",
             f"  默认消费类别：{config.expense_category}",
             f"  默认收入类别：{config.income_category}",
-            f"  本期按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
-            f"  本期按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
+            f"  {period_word}按默认收入类别归入：{_money(analysis.income_default)} {config.currency}",
+            f"  {period_word}按默认消费类别归入：{_money(analysis.expense_default)} {config.currency}",
             "",
             "注：外币不折算、不参与报告币种目标；证券按成本列示，不做市值估值；"
             "报告、查询、导出与终端界面共用同一套计算。",

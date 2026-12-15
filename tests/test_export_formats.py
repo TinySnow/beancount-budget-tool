@@ -168,6 +168,7 @@ REPORT_KEYS = [
     "overview",
     "limits",
     "allocations",
+    "range_movements",
     "balances",
     "tracking",
     "debts",
