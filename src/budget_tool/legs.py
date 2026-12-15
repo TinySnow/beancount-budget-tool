@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from .errors import RuleError
 from .ledger import Transaction
-from .model import Slice
+from .model import Slice, TrackingSlice
 from .tags import parse_tag, parse_tracking
 
 
@@ -21,7 +21,7 @@ class Leg:
     currency: str
     meta: dict
     explicit: tuple[Slice, ...] | None
-    tracking: tuple[str, ...]
+    tracking: tuple[TrackingSlice, ...]
     cost_number: Decimal | None = None
     cost_currency: str | None = None
     cost_date: date | None = None
@@ -119,10 +119,14 @@ def parse_legs(transaction: Transaction, currency: str, config) -> list[Leg]:
                 "把 tracking 移到对应的消费分录下",
             )
         try:
-            tracking = parse_tracking(tracking_raw) if tracking_raw is not None else ()
+            tracking = (
+                parse_tracking(tracking_raw, abs(posting.number))
+                if tracking_raw is not None
+                else ()
+            )
         except ValueError as exc:
             raise RuleError(
-                "TRACKING_INVALID", str(exc), "改成 `tracking: \"专题一，专题二\"`"
+                "TRACKING_INVALID", str(exc), "改成 `tracking: \"专题一 100，专题二 37.2\"`，或只写名字 `tracking: \"专题一，专题二\"`"
             ) from exc
 
         try:

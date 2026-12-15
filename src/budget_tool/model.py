@@ -29,6 +29,18 @@ class Slice:
 
 
 @dataclass(frozen=True)
+class TrackingSlice:
+    """tracking 专题的一项：名称 + 可选金额。
+
+    没有写金额时 amount 为 None，表示取该分录的会计金额；显式金额必须
+    不大于分录金额。多个 tracking 专题可以重叠，不要求和等于分录金额。
+    """
+
+    name: str
+    amount: Decimal | None = None
+
+
+@dataclass(frozen=True)
 class AccountRule:
     """`config.yml` 中按账户覆盖的默认值。"""
 

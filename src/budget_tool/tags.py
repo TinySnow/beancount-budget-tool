@@ -8,6 +8,7 @@
 - `fund: "Other Usage:100"`
 - `fund: "保险 400 元"`
 - `tracking: "九月旅行，大额支出"`
+- `tracking: "房租 400，水电气费 37.2"`（只写名字时取该分录会计金额）
 
 冒号只用于“名称:金额”，连字符不作分隔符。
 """
@@ -15,7 +16,7 @@
 import re
 from decimal import Decimal, InvalidOperation
 
-from .model import Slice
+from .model import Slice, TrackingSlice
 
 _SEPARATORS = re.compile(r"[,，|｜;；、]")
 _PLAIN_AMOUNT = re.compile(r"^\d+(?:\.\d+)?$")
@@ -27,7 +28,7 @@ _TRAILING_AMOUNT = re.compile(
 )
 
 
-def _amount(text: str, field: str) -> Decimal:
+def _amount(text: str, field: str, *, allow_zero: bool = False) -> Decimal:
     text = text.strip()
     if not _PLAIN_AMOUNT.fullmatch(text):
         raise ValueError(f"{field} 的金额必须是十进制正数：{text!r}")
@@ -35,12 +36,17 @@ def _amount(text: str, field: str) -> Decimal:
         value = Decimal(text)
     except InvalidOperation as exc:
         raise ValueError(f"{field} 的金额无法解析：{text!r}") from exc
-    if value <= 0:
+    if allow_zero:
+        if value < 0:
+            raise ValueError(f"{field} 的金额不能是负数")
+    elif value <= 0:
         raise ValueError(f"{field} 的切片金额必须大于 0")
     return value
 
 
-def _term(term: str, field: str) -> tuple[str, Decimal | None]:
+def _term(
+    term: str, field: str, *, allow_zero: bool = False
+) -> tuple[str, Decimal | None]:
     """解析一项，返回（名称，金额或 None）。"""
 
     term = term.strip()
@@ -52,14 +58,14 @@ def _term(term: str, field: str) -> tuple[str, Decimal | None]:
         name = colon.group("name").strip()
         if not name:
             raise ValueError(f"{field} 的名目不能为空")
-        return name, _amount(colon.group("amount"), field)
+        return name, _amount(colon.group("amount"), field, allow_zero=allow_zero)
 
     trailing = _TRAILING_AMOUNT.fullmatch(term)
     if trailing:
         name = trailing.group("name").strip()
         if not name:
             raise ValueError(f"{field} 的名目不能为空")
-        return name, _amount(trailing.group("amount"), field)
+        return name, _amount(trailing.group("amount"), field, allow_zero=allow_zero)
 
     return term, None
 
@@ -112,8 +118,16 @@ def parse_tag(raw: object, field: str, total: Decimal) -> tuple[Slice, ...]:
     return tuple(slices)
 
 
-def parse_tracking(raw: object) -> tuple[str, ...]:
-    """追踪专题只解析名称，不接受金额。"""
+def parse_tracking(
+    raw: object, total: Decimal | None = None
+) -> tuple[TrackingSlice, ...]:
+    """解析 tracking 专题：名称必填，金额可选。
+
+    - 只写名字：amount=None，之后按该分录的会计金额计（方向随分录符号）；
+    - 写了金额：必须不大于该分录金额（`total`）；
+    - 多个专题的显式金额互不约束，允许重叠、不要求和等于分录金额；
+    - 分割符、名称:金额、金额后缀“元/¥/￥”与 fund/budget 完全一致。
+    """
 
     if not isinstance(raw, str):
         raise ValueError("tracking 必须是字符串")
@@ -121,16 +135,23 @@ def parse_tracking(raw: object) -> tuple[str, ...]:
     if not text:
         raise ValueError("tracking 不能为空")
     if text == "-":
-        return ("-",)
+        return (TrackingSlice("-"),)
     parts = [part.strip() for part in _SEPARATORS.split(text)]
     if parts and parts[-1] == "":
         parts.pop()
     if not parts or any(not part for part in parts):
         raise ValueError("tracking 不能包含空项")
+    items: list[TrackingSlice] = []
     for part in parts:
-        if ":" in part or "：" in part:
-            raise ValueError(f"tracking 不接受金额：{part!r}")
-    names = tuple(parts)
+        name, amount = _term(part, "tracking", allow_zero=True)
+        if name == "-":
+            raise ValueError("tracking 的 `-` 只能单独使用")
+        if amount is not None and total is not None and amount > total:
+            raise ValueError(
+                f"tracking 专题 `{name}` 的金额 {amount} 大于分录金额 {total}"
+            )
+        items.append(TrackingSlice(name=name, amount=amount))
+    names = [item.name for item in items]
     if len(set(names)) != len(names):
         raise ValueError(f"tracking 的专题名重复：{text}")
-    return names
+    return tuple(items)

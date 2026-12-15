@@ -40,7 +40,34 @@ def test_slice_total_must_match() -> None:
         parse_tag("储蓄100，电子产品200", "fund", Decimal("400"))
 
 
-def test_tracking_rejects_amounts() -> None:
-    assert parse_tracking("九月旅行，大额支出") == ("九月旅行", "大额支出")
-    with pytest.raises(ValueError, match="不接受金额"):
-        parse_tracking("旅行:100")
+def test_tracking_names_default_to_no_amount() -> None:
+    items = parse_tracking("九月旅行，大额支出")
+    assert [(item.name, item.amount) for item in items] == [
+        ("九月旅行", None),
+        ("大额支出", None),
+    ]
+
+
+def test_tracking_supports_partial_amounts() -> None:
+    items = parse_tracking("房租400，水电气费:37.2|其他 10 元；零 0", Decimal("437.2"))
+    assert [(item.name, item.amount) for item in items] == [
+        ("房租", Decimal("400")),
+        ("水电气费", Decimal("37.2")),
+        ("其他", Decimal("10")),
+        ("零", Decimal("0")),
+    ]
+
+
+def test_tracking_amount_cannot_exceed_posting_total() -> None:
+    with pytest.raises(ValueError, match="大于分录金额"):
+        parse_tracking("房租 500", Decimal("437.2"))
+
+
+def test_tracking_amounts_may_overlap_and_exceed_total_sum() -> None:
+    items = parse_tracking("房租 400，水电气费 400", Decimal("437.2"))
+    assert sum((item.amount for item in items), Decimal("0")) == Decimal("800")
+
+
+def test_tracking_duplicate_names_are_rejected() -> None:
+    with pytest.raises(ValueError, match="专题名重复"):
+        parse_tracking("房租 100，房租 200", Decimal("437.2"))

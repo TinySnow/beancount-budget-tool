@@ -40,7 +40,7 @@ class BudgetFact:
     - `income`：正数是收入，负数是收入冲回；
     - `expense`：正数是消费，负数是退款；
     - `debt_borrowed` / `debt_repaid`：始终为正数，方向由 kind 表示；
-    - `tracking`：正数是支出，负数是退款。
+    - `tracking`：正数是支出，负数是退款；显式金额按分录方向带符号。
     """
 
     kind: str
@@ -144,10 +144,16 @@ def _derive_expense(
                     is_default=is_default,
                 )
             )
-    for name in leg.tracking:
-        if leg.number != 0:
+    for item in leg.tracking:
+        if item.amount is None:
+            # 只写名字：默认取该分录的会计金额（方向随分录符号）。
+            amount = leg.number
+        else:
+            sign = Decimal("1") if leg.number >= 0 else Decimal("-1")
+            amount = item.amount * sign
+        if amount != 0:
             facts.append(
-                _fact("tracking", transaction, name, leg.currency, leg.number)
+                _fact("tracking", transaction, item.name, leg.currency, amount)
             )
 
 
