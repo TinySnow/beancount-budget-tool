@@ -129,7 +129,10 @@ report:
             app._update_view()
             await pilot.press("f")
             assert "回车确认" in app._hints_text
-            app.query_one("#action-input").value = "生活费"
+            assert app._input_mode == "flow_subject"
+            await pilot.press("enter")
+            assert app._input_mode == "flow_account"
+            assert "0 = 不指定" in app.query_one("#body").render().plain
             await pilot.press("enter")
             await pilot.pause()
             assert app._show_query
@@ -450,7 +453,7 @@ def test_tui_every_screen_has_hints(tmp_path: Path) -> None:
             # 查流水结果页提示正倒序切换键。
             await pilot.press("f")
             assert "回车确认" in app._hints_text
-            app.query_one("#action-input").value = "生活费"
+            await pilot.press("enter")
             await pilot.press("enter")
             await pilot.pause()
             assert app._show_query

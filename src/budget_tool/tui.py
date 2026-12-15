@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 import re
 from calendar import monthrange
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -369,6 +371,48 @@ def render_help_text(bindings, context: str) -> str:
     return chr(10).join(lines)
 
 
+@dataclass(frozen=True)
+class PickOption:
+    """流水选择器的一项：展示编号 + 标签 + 实际传入 query_flow 的值。"""
+
+    number: int
+    label: str
+    value: str | None
+
+
+def flow_picker_options(result) -> tuple[tuple[PickOption, ...], dict[str, tuple[PickOption, ...]]]:
+    """从一次全量流水结果生成预算科目列表和各科目下的会计科目列表。
+
+    列表只包含当前区间实际出现的账户，排序按名称稳定；account 列表的 0 号
+    永远是不指定，保留来源和去向全部可见。
+    """
+
+    rows = (*result.opening, *result.changes, *result.closing)
+    accounts: dict[str, set[str]] = defaultdict(set)
+    for row in rows:
+        accounts[row.subject].add(row.account)
+    change_counts = Counter((row.subject, row.account) for row in result.changes)
+    subjects = sorted(accounts)
+    subject_options = tuple(
+        PickOption(index, f"{subject}（{len(accounts[subject])} 个账户）", subject)
+        for index, subject in enumerate(subjects, start=1)
+    )
+    account_options: dict[str, tuple[PickOption, ...]] = {}
+    for subject in subjects:
+        account_options[subject] = (
+            PickOption(0, "不指定（查看全部账户与来源去向）", None),
+            *tuple(
+                PickOption(
+                    index,
+                    f"{account}（{change_counts.get((subject, account), 0)} 笔变动）",
+                    account,
+                )
+                for index, account in enumerate(sorted(accounts[subject]), start=1)
+            ),
+        )
+    return subject_options, account_options
+
+
 class BudgetTui(App):
     """只读终端界面；不编辑账本，除显式导出外不写文件。"""
 
@@ -407,6 +451,7 @@ class BudgetTui(App):
         Binding("t", "filter_group", "筛选待审根因", show=False),
         Binding("f", "query_flow", "查流水", show=False),
         Binding("o", "toggle_order", "流水正序/倒序", show=False),
+        Binding("a", "pick_account", "切换流水会计科目", show=False),
         Binding("e", "export", "导出", show=False),
         Binding("g", "goto_date", "跳转月份/日期", show=False),
         Binding("v", "toggle_range", "区间汇总", show=False),
@@ -450,10 +495,18 @@ class BudgetTui(App):
         self._range_end: date | None = None
         self._query_text = ""
         self._query_subject = ""
+        self._query_account: str | None = None
         self._query_order = "desc"
         self._query_start: date | None = None
         self._query_end: date | None = None
         self._query_return_pending = False
+        self._pick_options: tuple[PickOption, ...] = ()
+        self._pick_cursor = 0
+        self._pick_kind: str | None = None
+        self._pick_subject: str | None = None
+        self._pick_snapshot: dict[str, int] | None = None
+        self._flow_subject_options: tuple[PickOption, ...] = ()
+        self._flow_account_options: dict[str, tuple[PickOption, ...]] = {}
         self._hints_text = ""
 
     def compose(self) -> ComposeResult:
@@ -608,7 +661,10 @@ class BudgetTui(App):
         """根据当前状态渲染正文，并更新底部按键提示。"""
 
         body_class = "view-report"
-        if self._show_help:
+        if self._input_mode in {"flow_subject", "flow_account"}:
+            text = self._picker_text()
+            view = "选择预算科目" if self._input_mode == "flow_subject" else "选择会计科目"
+        elif self._show_help:
             text = render_help_text(self.BINDINGS, self._context_label())
             view = "帮助"
             body_class = "view-help"
@@ -707,14 +763,18 @@ class BudgetTui(App):
 
         input_widget = self.query_one("#action-input", Input)
         if input_widget.display:
+            if self._input_mode == "flow_account":
+                return f"{input_widget.placeholder}    回车确认 · ↑/↓ 选择 · Esc 返回预算科目"
+            if self._input_mode == "flow_subject":
+                return f"{input_widget.placeholder}    回车确认 · ↑/↓ 选择 · Esc 取消"
             return f"{input_widget.placeholder}    回车确认 · Esc 取消"
         if self._show_help:
             return "Esc 或 h 返回 · q 退出"
         if self._show_query:
             order_text = "正序" if self._query_order == "asc" else "倒序"
             return (
-                f"o 切换正序/倒序（当前 {order_text}） · f 再查一个科目 · "
-                "Esc 返回 · h 全部按键 · q 退出"
+                f"o 切换正序/倒序（当前 {order_text}） · a 切换会计科目 · "
+                "f 再查一个预算科目 · Esc 返回 · h 全部按键 · q 退出"
             )
         if self._show_config:
             return (
@@ -796,6 +856,25 @@ class BudgetTui(App):
     def action_close_overlay(self) -> None:
         input_widget = self.query_one("#action-input", Input)
         if input_widget.display:
+            if self._input_mode == "flow_account":
+                # 第二步 Esc 回到第一步，不丢失已经生成的列表快照。
+                self._pick_kind = "subject"
+                self._pick_options = self._flow_subject_options
+                self._pick_cursor = next(
+                    (index for index, option in enumerate(self._pick_options)
+                     if option.value == self._pick_subject),
+                    0,
+                )
+                self._input_mode = "flow_subject"
+                input_widget.value = ""
+                input_widget.placeholder = "输入预算科目编号"
+                input_widget.focus()
+                self._update_view()
+                return
+            if self._input_mode == "flow_subject":
+                self._clear_picker()
+                self._update_view()
+                return
             input_widget.display = False
             self._input_mode = None
             input_widget.value = ""
@@ -844,6 +923,11 @@ class BudgetTui(App):
             self._update_view()
 
     def action_move_up(self) -> None:
+        if self._input_mode in {"flow_subject", "flow_account"} and self._pick_options:
+            if self._pick_cursor > 0:
+                self._pick_cursor -= 1
+            self._update_view()
+            return
         if self._show_pending and self._analysis is not None:
             if self._pending_index > 0:
                 self._pending_index -= 1
@@ -852,6 +936,11 @@ class BudgetTui(App):
         self.query_one("#main-pane").scroll_up()
 
     def action_move_down(self) -> None:
+        if self._input_mode in {"flow_subject", "flow_account"} and self._pick_options:
+            if self._pick_cursor + 1 < len(self._pick_options):
+                self._pick_cursor += 1
+            self._update_view()
+            return
         if self._show_pending and self._analysis is not None:
             items = self._pending_items()
             if self._pending_index + 1 < len(items):
@@ -982,12 +1071,126 @@ class BudgetTui(App):
 
     # ------------------------------------------------------------ 查流水
 
+    def _fetch_flow(self, subject: str | None = None, account: str | None = None):
+        """用与 CLI 相同的 query_flow 计算一次；调用方负责判断返回类型。"""
+
+        from .query import query_flow
+
+        if self._query_start is None or self._query_end is None:
+            raise InputError("还没有可查询的报告区间")
+        return query_flow(
+            self.config_path,
+            self._query_start.isoformat(),
+            self._query_end.isoformat(),
+            subject=subject,
+            account=account,
+            order=self._query_order,
+        )
+
     def action_query_flow(self) -> None:
+        """查流水第一步：列出当前区间可查的预算科目。"""
+
         self._show_help = False
         self._query_return_pending = self._show_pending
-        self._open_input(
-            "flow", "预算科目，例如 生活费；回车查询，Esc 返回"
+        from .query import QueryFlowResult
+
+        try:
+            result = self._fetch_flow()
+        except InputError as error:
+            self._set_message(f"查询失败：{error}")
+            return
+        if not isinstance(result, QueryFlowResult):
+            self._set_message("当前状态无法列出流水科目；先修好待审项或等待数据")
+            return
+        subjects, accounts = flow_picker_options(result)
+        if not subjects:
+            self._set_message("这个区间没有可查的预算科目流水")
+            return
+        self._flow_subject_options = subjects
+        self._flow_account_options = accounts
+        self._open_subject_picker(self._query_subject or None)
+
+    def _open_subject_picker(self, default_subject: str | None = None) -> None:
+        self._pick_kind = "subject"
+        self._pick_options = self._flow_subject_options
+        self._pick_subject = None
+        self._pick_cursor = next(
+            (index for index, option in enumerate(self._pick_options) if option.value == default_subject),
+            0,
         )
+        self._pick_snapshot = dict(self._snapshot)
+        self._input_mode = "flow_subject"
+        self._open_input(
+            "flow_subject",
+            "输入预算科目编号",
+        )
+
+    def _open_account_picker(self, subject: str, default_account: str | None = None) -> None:
+        self._pick_kind = "account"
+        self._pick_subject = subject
+        self._pick_options = self._flow_account_options.get(subject, ())
+        self._pick_cursor = next(
+            (index for index, option in enumerate(self._pick_options) if option.value == default_account),
+            0,
+        )
+        self._pick_snapshot = dict(self._snapshot)
+        self._open_input(
+            "flow_account",
+            "输入会计科目编号（0=不指定）",
+        )
+
+    def _picker_text(self) -> str:
+        if self._pick_kind == "subject":
+            title = f"查流水 · 预算科目（{self._query_start:%Y-%m-%d} ~ {self._query_end:%Y-%m-%d}）"
+        else:
+            title = f"查流水 · {self._pick_subject} · 会计科目"
+        lines = [title, "", "↑/↓ 选择，输入数字后回车；空回车选中高亮项。", ""]
+        for index, option in enumerate(self._pick_options):
+            marker = ">" if index == self._pick_cursor else " "
+            lines.append(f" {marker} {option.number}  {option.label}")
+        if self._pick_kind == "account":
+            lines.extend(["", "0 = 不指定；保留该预算科目的全部账户流水。"])
+        return "\n".join(lines)
+
+    def _clear_picker(self) -> None:
+        widget = self.query_one("#action-input", Input)
+        widget.display = False
+        widget.value = ""
+        self._input_mode = None
+        self._pick_kind = None
+        self._pick_subject = None
+        self._pick_options = ()
+        self._pick_snapshot = None
+        self.query_one("#main-pane").focus()
+
+    def _submit_pick(self, text: str) -> None:
+        if self._pick_snapshot != self._snapshot:
+            self._clear_picker()
+            self._set_message("账本已变化，请重新按 f 查流水")
+            return
+        raw = text.strip()
+        option: PickOption | None = None
+        if raw.isdigit():
+            number = int(raw)
+            option = next((item for item in self._pick_options if item.number == number), None)
+        elif raw:
+            option = next((item for item in self._pick_options if item.value == raw), None)
+        elif 0 <= self._pick_cursor < len(self._pick_options):
+            option = self._pick_options[self._pick_cursor]
+        if option is None:
+            numbers = [item.number for item in self._pick_options]
+            widget = self.query_one("#action-input", Input)
+            widget.value = ""
+            if numbers:
+                self._set_message(f"请输入编号或名称：可选 {min(numbers)} ~ {max(numbers)}")
+            return
+        if self._pick_kind == "subject":
+            self._pick_subject = option.value
+            self._open_account_picker(option.value or "")
+            return
+        subject = self._pick_subject
+        self._clear_picker()
+        self._run_query(subject or "", option.value)
 
     def _open_input(self, mode: str, placeholder: str) -> None:
         self._input_mode = mode
@@ -999,6 +1202,29 @@ class BudgetTui(App):
         # 提示栏同步显示“回车确认 / Esc 取消”。
         self._update_view()
 
+    def action_pick_account(self) -> None:
+        """在流水结果页重新打开第二步的会计科目选择，0 保留全量。"""
+
+        self._show_help = False
+        if not self._show_query or not self._query_subject:
+            self._set_message("a 只在查流水结果页可用")
+            return
+        from .query import QueryFlowResult
+
+        try:
+            result = self._fetch_flow(self._query_subject)
+        except InputError as error:
+            self._set_message(f"查询失败：{error}")
+            return
+        if not isinstance(result, QueryFlowResult):
+            self._set_message("当前状态无法切换会计科目")
+            return
+        self._flow_subject_options, self._flow_account_options = flow_picker_options(result)
+        if self._query_subject not in self._flow_account_options:
+            self._set_message("这个预算科目已经不可查，请重新按 f 选择")
+            return
+        self._open_account_picker(self._query_subject, self._query_account)
+
     def action_toggle_order(self) -> None:
         """在流水结果页切换正序/倒序，并用同一实现重新查询。"""
 
@@ -1007,12 +1233,11 @@ class BudgetTui(App):
             self._set_message("o 只在查流水结果页可用")
             return
         self._query_order = "asc" if self._query_order == "desc" else "desc"
-        self._run_query(self._query_subject)
+        self._run_query(self._query_subject, self._query_account)
         order_text = "正序" if self._query_order == "asc" else "倒序"
         self._set_message(f"流水已切换为{order_text}")
 
-    def _run_query(self, text: str) -> None:
-        subject = text.strip()
+    def _run_query(self, subject: str, account: str | None = None) -> None:
         if not subject or self._query_start is None or self._query_end is None:
             self.action_close_query()
             return
@@ -1024,6 +1249,7 @@ class BudgetTui(App):
                 self._query_start.isoformat(),
                 self._query_end.isoformat(),
                 subject=subject,
+                account=account,
                 order=self._query_order,
             )
         except InputError as error:
@@ -1034,12 +1260,14 @@ class BudgetTui(App):
                     result.analysis is not None
                     and result.analysis.status == "pending"
                 )
-                self._query_text = render_flow_text(result, diagnostic=pending)
+                filter_line = f"预算科目：{subject} · 会计科目：{account or '不指定（全部）'}"
+                self._query_text = filter_line + "\n" + render_flow_text(result, diagnostic=pending)
             else:
                 self._query_text = "查询失败：没有可用结果"
         self._show_query = True
         self._show_config = False
         self._query_subject = subject
+        self._query_account = account
         self._update_view()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -1047,12 +1275,13 @@ class BudgetTui(App):
             return
         text = event.value
         mode = self._input_mode
+        if mode in {"flow_subject", "flow_account"}:
+            self._submit_pick(text)
+            return
         event.input.display = False
         self._input_mode = None
         self.query_one("#main-pane").focus()
-        if mode == "flow":
-            self._run_query(text)
-        elif mode == "range":
+        if mode == "range":
             try:
                 start, end = parse_range_input(text)
             except (InputError, ValueError) as error:
