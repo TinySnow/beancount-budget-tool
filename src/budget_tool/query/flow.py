@@ -417,7 +417,116 @@ def _money(value: Decimal) -> str:
     return format(value, "f")
 
 
-def render_flow_text(result: QueryFlowResult, *, diagnostic: bool = False) -> str:
+def _render_flow_tui(
+    result: QueryFlowResult, diagnostic: bool, max_width: int
+) -> str:
+    """TUI 用的流水排版：字段做成对齐卡片，长账户/来源自动折行。"""
+
+    from ..report import _pad, _width, _wrap_text
+
+    def card(fields: list[tuple[str, str]]) -> list[str]:
+        label_width = max(_width(label + "：") for label, _ in fields)
+        lines: list[str] = []
+        for label, value in fields:
+            prefix = "  " + _pad(label + "：", label_width)
+            chunks = _wrap_text(value, max(8, max_width - _width(prefix)))
+            lines.append(prefix + chunks[0])
+            lines.extend(" " * _width(prefix) + chunk for chunk in chunks[1:])
+        return lines
+
+    def account(row: QueryFlowRow) -> str:
+        if row.kind == "flow_book":
+            return f"{row.account}（流水账面）"
+        return row.account
+
+    def balance(row: QueryFlowRow) -> str:
+        if row.kind == "flow_book":
+            return f"{_money(row.balance)}（流水账面）"
+        return _money(row.balance)
+
+    title = result.subject or result.account or "全部"
+    lines = [f"{result.start:%Y-%m-%d} ~ {result.end:%Y-%m-%d}  流水：{title}"]
+    if diagnostic:
+        lines.append(
+            "待审诊断：以下流水来自未通过校验的计算，只用于定位问题，"
+            "不能作为月报结论。"
+        )
+    lines.append("")
+
+    def boundary_rows(rows) -> list[str]:
+        out: list[str] = []
+        if not rows:
+            return ["  （无）"]
+        for index, row in enumerate(rows):
+            if index:
+                out.append("")
+            fields = [("账户", account(row))]
+            if result.subject is None:
+                fields.append(("用途", row.subject))
+            fields.extend([("币种", row.currency), ("余额", balance(row))])
+            out.extend(card(fields))
+        return out
+
+    lines.append("【期初】")
+    lines.extend(boundary_rows(result.opening))
+    lines.extend(["", "【逐笔变动】"])
+    if result.changes:
+        for index, row in enumerate(result.changes):
+            if index:
+                lines.append("")
+            fields = [("日期", f"{row.date:%Y-%m-%d}")]
+            if result.account is None:
+                fields.append(("账户", account(row)))
+            if result.subject is None:
+                fields.append(("用途", row.subject))
+            fields += [
+                ("摘要", row.description),
+                ("变动", _money(row.amount)),
+                ("变动后余额", balance(row)),
+                ("来源", row.source),
+            ]
+            lines.extend(card(fields))
+    else:
+        lines.append("  （无）")
+    lines.extend(["", "【期末】"])
+    lines.extend(boundary_rows(result.closing))
+
+    if any(
+        row.kind == "flow_book"
+        for row in (*result.opening, *result.changes, *result.closing)
+    ):
+        purchases = sum(
+            (
+                row.amount
+                for row in result.changes
+                if row.kind == "flow_book" and row.amount > 0
+            ),
+            Decimal("0"),
+        )
+        redemptions = -sum(
+            (
+                row.amount
+                for row in result.changes
+                if row.kind == "flow_book" and row.amount < 0
+            ),
+            Decimal("0"),
+        )
+        lines.extend(
+            [
+                "",
+                f"流水账户合计：申购 {_money(purchases)}，赎回 {_money(redemptions)}",
+                "注：标注「流水账面」的行是流水账户的累计申购/赎回金额，不是现金；",
+                "    它与余额账户并列，用来回答“这笔钱买到哪个基金/产品去了”。",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_flow_text(
+    result: QueryFlowResult, *, diagnostic: bool = False, max_width: int | None = None
+) -> str:
+    if max_width is not None:
+        return _render_flow_tui(result, diagnostic, max_width)
     title = result.subject or result.account or "全部"
     lines = [
         f"{result.start:%Y-%m-%d} ~ {result.end:%Y-%m-%d}  流水：{title}",

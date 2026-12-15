@@ -499,6 +499,8 @@ class BudgetTui(App):
         self._query_text = ""
         self._query_subject = ""
         self._query_account: str | None = None
+        self._query_result = None
+        self._query_diagnostic = False
         self._query_order = "desc"
         self._query_start: date | None = None
         self._query_end: date | None = None
@@ -525,6 +527,32 @@ class BudgetTui(App):
         self._snapshot = _snapshot(self.config_path)
         self.refresh_view()
         self.set_interval(1.0, self._poll)
+
+    def on_resize(self, event) -> None:
+        """窗口宽度变化时重新排版，不重新读账本。"""
+
+        if self._analysis is None or self._analysis.status != "certified":
+            return
+        old_section = (
+            self._sections[self._section_index][0]
+            if self._sections and self._section_index < len(self._sections)
+            else None
+        )
+        self._sections = report_sections(
+            self._analysis, max_width=self._report_width()
+        )
+        titles = [title for title, _text in self._sections]
+        self._section_index = (
+            titles.index(old_section) if old_section in titles else 0
+        )
+        if self._show_query and self._query_result is not None:
+            self._query_text = self._flow_text(
+                self._query_result,
+                self._query_subject,
+                self._query_account,
+                self._query_diagnostic,
+            )
+        self._update_view()
 
     def _poll(self) -> None:
         current = _snapshot(self.config_path)
@@ -613,7 +641,7 @@ class BudgetTui(App):
             else None
         )
         if analysis.status == "certified":
-            self._sections = report_sections(analysis)
+            self._sections = report_sections(analysis, max_width=self._report_width())
         else:
             self._sections = ()
         titles = [title for title, _text in self._sections]
@@ -740,6 +768,28 @@ class BudgetTui(App):
         if self._range_start and self._range_end:
             return f"{self._range_start:%Y-%m-%d} ~ {self._range_end:%Y-%m-%d}"
         return "区间"
+
+    def _report_width(self) -> int:
+        """TUI 正文可用宽度：扣掉 #body 左右 padding 和滚动条余量。"""
+
+        return max(24, self.size.width - 6)
+
+    def _flow_text(self, result, subject: str, account: str | None, pending: bool) -> str:
+        """TUI 流水文本：筛选行也按宽度折行，再交给宽度感知的卡片排版。"""
+
+        from .query import render_flow_text
+        from .report import _wrap_lines
+
+        filter_line = f"预算科目：{subject} · 会计科目：{account or '不指定（全部）'}"
+        return (
+            _wrap_lines(filter_line, self._report_width())
+            + "\n"
+            + render_flow_text(
+                result,
+                diagnostic=pending,
+                max_width=self._report_width(),
+            )
+        )
 
     def _context_label(self) -> str:
         """帮助页顶部的当前状态摘要。"""
@@ -1291,9 +1341,13 @@ class BudgetTui(App):
                     result.analysis is not None
                     and result.analysis.status == "pending"
                 )
-                filter_line = f"预算科目：{subject} · 会计科目：{account or '不指定（全部）'}"
-                self._query_text = filter_line + "\n" + render_flow_text(result, diagnostic=pending)
+                self._query_result = result
+                self._query_diagnostic = pending
+                self._query_text = self._flow_text(
+                    result, subject, account, pending
+                )
             else:
+                self._query_result = None
                 self._query_text = "查询失败：没有可用结果"
         self._show_query = True
         self._show_config = False

@@ -239,3 +239,36 @@ def test_y_copies_full_plain_flow_text_not_just_viewport(tmp_path, monkeypatch) 
                 assert border not in copied[0]
 
     asyncio.run(scenario())
+
+
+def test_tui_flow_renderer_uses_aligned_cards_when_narrow(tmp_path: Path) -> None:
+    from budget_tool.query import query_flow, render_flow_text
+    from budget_tool.report import _width
+
+    config = _write_case(tmp_path)
+    result = query_flow(config, "2026-03", "2026-03", subject="旅游")
+    text = render_flow_text(result, max_width=42)
+    lines = text.splitlines()
+
+    # 章节顺序正确，长账户/来源按宽度折行，任何一行都不超过可用宽度。
+    assert lines.index("【期初】") < lines.index("【逐笔变动】") < lines.index("【期末】")
+    assert all(_width(line) <= 42 for line in lines)
+    assert "  日期：" in text
+    assert "  摘要：" in text
+    assert "  来源：" in text
+    # 指定预算科目后不再逐行重复固定的“用途”。
+    assert "  用途：" not in text
+
+
+def test_tui_report_sections_wrap_tables_at_available_width(tmp_path: Path) -> None:
+    from budget_tool.engine import compute
+    from budget_tool.report import _width, report_sections
+
+    analysis = compute(_write_case(tmp_path), "2026-03")
+    sections = dict(report_sections(analysis, max_width=32))
+    for title in ("账户用途分布", "本期流量", "用途汇总"):
+        assert title in sections
+        for line in sections[title].splitlines():
+            assert _width(line) <= 32, (title, line)
+    # 窄宽度下表格转为“标签：值”的对齐卡片，不靠不可控的终端折行。
+    assert "  账户：" in sections["账户用途分布"]
