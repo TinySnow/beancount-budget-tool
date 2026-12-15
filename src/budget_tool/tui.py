@@ -519,6 +519,7 @@ class BudgetTui(App):
         self._query_start: date | None = None
         self._query_end: date | None = None
         self._query_return_pending = False
+        self._report_order = "asc"
         self._body_text = ""
         self._pick_options: tuple[PickOption, ...] = ()
         self._pick_cursor = 0
@@ -629,7 +630,7 @@ class BudgetTui(App):
             else None
         )
         if analysis.status == "certified":
-            self._sections = report_sections(analysis)
+            self._sections = report_sections(analysis, order=self._report_order)
         else:
             self._sections = ()
         titles = [title for title, _text in self._sections]
@@ -837,14 +838,14 @@ class BudgetTui(App):
             position = f"（{self._section_index + 1}/{total}）" if total else ""
             return (
                 f"←/→ 分区{position} · Shift+←/→ 左右滑 · v 重选区间 · Esc 返回月报/周期 · "
-                "p 待审 · e 导出 · f 查流水 · y 复制本分区 · r 重算 · h 全部按键 · q 退出"
+                "o 正/倒序 · p 待审 · e 导出 · f 查流水 · y 复制本分区 · r 重算 · h 全部按键 · q 退出"
             )
         total = len(self._sections)
         position = (
             f"（{self._section_index + 1}/{total}）" if total else ""
         )
         return (
-            f"←/→ 分区{position} · Shift+←/→ 左右滑 · [/] 周期 · g 跳日期 · v 区间 · p 待审 · "
+            f"←/→ 分区{position} · Shift+←/→ 左右滑 · [/] 周期 · g 跳日期 · v 区间 · o 正/倒序 · p 待审 · "
             "e 导出 · f 查流水 · y 复制本分区 · s 配置 · c 周期模式 · r 重算 · h 全部按键 · q 退出"
         )
 
@@ -1304,16 +1305,41 @@ class BudgetTui(App):
         self._open_account_picker(self._query_subject, self._query_account)
 
     def action_toggle_order(self) -> None:
-        """在流水结果页切换正序/倒序，并用同一实现重新查询。"""
+        """切换当前页面的正序/倒序。
+
+        流水结果页重跑 query_flow；报告页把所有表格的数据行倒序或恢复，
+        表头、说明和警告文字保持不动。这样每个长表格都能直接翻到另一端。
+        """
 
         self._show_help = False
-        if not self._show_query or not self._query_subject:
-            self._set_message("o 只在查流水结果页可用")
+        if self._show_query and self._query_subject:
+            self._query_order = "asc" if self._query_order == "desc" else "desc"
+            self._run_query(self._query_subject, self._query_account)
+            order_text = "正序" if self._query_order == "asc" else "倒序"
+            self._set_message(f"流水已切换为{order_text}")
             return
-        self._query_order = "asc" if self._query_order == "desc" else "desc"
-        self._run_query(self._query_subject, self._query_account)
-        order_text = "正序" if self._query_order == "asc" else "倒序"
-        self._set_message(f"流水已切换为{order_text}")
+        if (
+            self._analysis is not None
+            and self._analysis.status == "certified"
+            and self._sections
+            and not self._show_pending
+            and not self._show_config
+        ):
+            self._report_order = "desc" if self._report_order == "asc" else "asc"
+            old_section = self._sections[self._section_index][0]
+            self._sections = report_sections(
+                self._analysis, order=self._report_order
+            )
+            titles = [title for title, _text in self._sections]
+            self._section_index = (
+                titles.index(old_section) if old_section in titles else 0
+            )
+            self._update_view()
+            self.query_one("#main-pane").scroll_to(x=0, y=0, animate=False)
+            order_text = "正序" if self._report_order == "asc" else "倒序"
+            self._set_message(f"报告列表已切换为{order_text}")
+            return
+        self._set_message("当前页面没有可切换正倒序的列表")
 
     def _run_query(self, subject: str, account: str | None = None) -> None:
         if not subject or self._query_start is None or self._query_end is None:
@@ -1351,7 +1377,7 @@ class BudgetTui(App):
         self._query_subject = subject
         self._query_account = account
         self._update_view()
-        self.query_one("#main-pane").scroll_to(x=0, animate=False)
+        self.query_one("#main-pane").scroll_to(x=0, y=0, animate=False)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "action-input":
@@ -1396,7 +1422,7 @@ class BudgetTui(App):
         self._show_query = False
         self._show_pending = self._query_return_pending
         self._update_view()
-        self.query_one("#main-pane").scroll_to(x=0, animate=False)
+        self.query_one("#main-pane").scroll_to(x=0, y=0, animate=False)
 
 
 def _section_class(title: str) -> str:

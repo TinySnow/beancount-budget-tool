@@ -340,3 +340,51 @@ def test_tui_report_view_scrolls_horizontally_with_shift_arrows(tmp_path: Path) 
             assert main.scroll_x == 0
 
     asyncio.run(scenario())
+
+
+def test_report_sections_order_reverses_table_rows_only(tmp_path: Path) -> None:
+    from budget_tool.engine import compute
+    from budget_tool.report import report_sections
+
+    analysis = compute(_write_case(tmp_path), "2026-03")
+    asc = dict(report_sections(analysis))
+    desc = dict(report_sections(analysis, order="desc"))
+    asc_lines = asc["账户用途分布"].splitlines()
+    desc_lines = desc["账户用途分布"].splitlines()
+    assert asc_lines[:2] == desc_lines[:2]  # 标题、表头不参与倒序
+    assert asc_lines[2:] == list(reversed(desc_lines[2:]))
+    assert "本期流量" in asc and asc["本期流量"] == desc["本期流量"]  # 单行无需翻转
+
+
+def test_tui_o_toggles_report_table_order(tmp_path: Path) -> None:
+    import asyncio
+
+    config = _write_case(tmp_path)
+
+    async def scenario() -> None:
+        from budget_tool.tui import BudgetTui
+
+        app = BudgetTui(config, "2026-03")
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            titles = [title for title, _text in app._sections]
+            assert "o 正/倒序" in app._hints_text
+            index = titles.index("账户用途分布")
+            app._section_index = index
+            app._update_view()
+            asc_text = app._sections[index][1]
+            await pilot.press("o")
+            await pilot.pause()
+            assert app._report_order == "desc"
+            assert app._sections[index][1] != asc_text
+            assert app._sections[index][1].splitlines()[2:] == list(
+                reversed(asc_text.splitlines()[2:])
+            )
+            assert "报告列表已切换为倒序" in app._last_message
+            await pilot.press("o")
+            await pilot.pause()
+            assert app._report_order == "asc"
+            assert app._sections[index][1] == asc_text
+            assert "报告列表已切换为正序" in app._last_message
+
+    asyncio.run(scenario())

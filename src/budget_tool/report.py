@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections import defaultdict
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -29,7 +30,14 @@ def _money(value: Decimal) -> str:
     whole, fraction = text.split(".", 1)
     return f"{whole}.{fraction.ljust(2, '0')}"
 
+# TUI 的“正序/倒序”切换；只影响表格数据行，不影响表头和说明。
+_TABLE_ORDER: ContextVar[str] = ContextVar("report_table_order", default="asc")
+
+
 def _table(headers: tuple[str, ...], rows) -> list[str]:
+    rows = list(rows)
+    if _TABLE_ORDER.get() == "desc":
+        rows.reverse()
     all_rows = [headers, *rows]
     widths = [max(_width(row[i]) for row in all_rows) for i in range(len(headers))]
     return [
@@ -350,10 +358,21 @@ def render(analysis: Analysis) -> str:
         return pending_text(analysis)
     return build_report(analysis).text()
 
-def report_sections(analysis: Analysis) -> tuple[tuple[str, str], ...]:
-    """返回（标题，文本）分区；总览包含报告头，结构来自同一份 ReportDocument。"""
+def report_sections(
+    analysis: Analysis, *, order: str = "asc"
+) -> tuple[tuple[str, str], ...]:
+    """返回（标题，文本）分区；总览包含报告头，结构来自同一份 ReportDocument。
 
-    document = build_report(analysis)
+    `order="desc"` 只把每个表格的数据行倒序，表头、说明和警告文字不动。
+    """
+
+    if order not in {"asc", "desc"}:
+        raise ValueError("order 只能是 asc 或 desc")
+    token = _TABLE_ORDER.set(order)
+    try:
+        document = build_report(analysis)
+    finally:
+        _TABLE_ORDER.reset(token)
     return tuple(
         (section.title, ("\n".join(document.header) + "\n\n" if section.title == "总览" else "") + section.text())
         for section in document.sections
